@@ -17,6 +17,8 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = []
@@ -29,8 +31,9 @@ dev = ["pytest>=7", "ruff>=0.5"]
 omp = "omp.__main__:main"
 
 [project.urls]
-Homepage = "https://ai-disclosures.org/ompi"
-Repository = "https://github.com/The-AI-Disclosures-Project/Open-Memory-Protocol"
+Homepage = "https://github.com/SrulyRosenblat/omp-python-sdk"
+Repository = "https://github.com/SrulyRosenblat/omp-python-sdk"
+Issues = "https://github.com/SrulyRosenblat/omp-python-sdk/issues"
 Specification = "https://ai-disclosures.org/ompi"
 
 [build-system]
@@ -38,7 +41,10 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["omp"]
+packages = ["omp"]  # every file in the folder, py.typed included
+
+[tool.hatch.build.targets.sdist]
+include = ["omp", "tests", "examples", "docs", "skills", "README.md", "LICENSE", "pyproject.toml"]
 
 [tool.ruff]
 line-length = 100
@@ -46,3 +52,4 @@ target-version = "py310"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-ra"
