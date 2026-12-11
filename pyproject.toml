@@ -1,0 +1,48 @@
+[project]
+name = "omp-sdk"
+version = "0.1.0"
+description = "A small Python SDK for the Open Memory Protocol (OMP): memories, stores, exchange and sync"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Open Memory Protocol Initiative", email = "ompi@aidisclosures.org" },
+]
+keywords = ["ai", "agent-memory", "interoperability", "memory", "open-standards"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = []
+
+[project.optional-dependencies]
+jwt = ["cryptography"]
+dev = ["pytest>=7", "ruff>=0.5"]
+
+[project.scripts]
+omp = "omp.__main__:main"
+
+[project.urls]
+Homepage = "https://ai-disclosures.org/ompi"
+Repository = "https://github.com/The-AI-Disclosures-Project/Open-Memory-Protocol"
+Specification = "https://ai-disclosures.org/ompi"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["omp"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
