@@ -77,6 +77,87 @@ omp list ./memory
 omp export ./memory backup.omp.json
 ```
 
+## Adapt an existing memory store
+
+Already have a memory system? Subclass `omp.Store`, implement four methods over your own
+storage, and it speaks OMP. This one wraps a [Pinecone](https://www.pinecone.io) index:
+
+```python
+import json
+
+import omp
+
+
+class PineconeStore(omp.Store):
+    """OMP on top of a Pinecone index whose `chunk_text` field has integrated embedding."""
+
+    def __init__(self, index, namespace="memories"):
+        self.docs, self.ns = index.documents, namespace
+
+    def save(self, memory):          # store the current revision under memory.key
+        self.docs.upsert(namespace=self.ns, documents=[{
+            "_id": memory.key,
+            "chunk_text": memory.body,                  # the text Pinecone embeds
+            "omp": json.dumps(memory.to_dict()),        # the whole memory, to get it back
+        }])
+
+    def load(self, key):             # -> Memory or None
+        got = self.docs.fetch(namespace=self.ns, ids=[key], include_fields=["omp"])
+        doc = got["documents"].get(key)
+        return omp.Memory.from_dict(json.loads(doc["omp"])) if doc else None
+
+    def remove(self, key):
+        self.docs.delete(namespace=self.ns, ids=[key])
+
+    def all(self):                   # -> every stored Memory
+        keys = [doc._id for doc in self.docs.list(namespace=self.ns)]
+        return [m for m in map(self.load, keys) if m]
+
+    def search(self, query, limit):  # optional: recall by meaning instead of keywords
+        if not query:
+            return list(self.all())[:limit]
+        found = self.docs.search(
+            namespace=self.ns, top_k=limit or 10, include_fields=["omp"],
+            score_by=[{"type": "embed", "fields": ["chunk_text"], "query": query}],
+        )
+        return [omp.Memory.from_dict(json.loads(match.omp)) for match in found.matches]
+```
+
+Then use it like any other store:
+
+```python
+import os
+
+from pinecone import Pinecone
+
+pc = Pinecone(api_key=os.environ["PINECONE_API_KEY"])
+store = PineconeStore(pc.index(name="agent-memory"))
+
+m = store.remember("User prefers concise answers.", tags=["preference"], by="user:jordan")
+store.revise(m, "User prefers short answers.", by="agent:notes")
+store.recall("how long should replies be?")     # semantic search, through Pinecone
+
+store.export_to("backup.omp.json")              # a portable OMP export file
+store.tools(format="anthropic")                 # remember / recall tools for an agent
+omp.open("./memory").import_from(store)         # or copy it into a folder of markdown
+server = omp.serve(store, port=8800)            # or serve it so other OMP stores can sync
+```
+
+The four methods are all you have to write. `omp.Store` supplies the rest: versions and
+lineage, branches, deletes, forgets and tombstones, export and import, the change feed, sync,
+the HTTP server and the agent tools. `memory.key` is the memory's origin plus its identifier;
+use it as your primary key.
+
+Two optional overrides: `search(query, limit)`, used above to recall by meaning, and
+`load_state()` with `save_state(state=None)` to persist the store's change log and tombstones,
+which are otherwise kept in memory.
+
+The adapter follows Pinecone's Documents API (Python SDK v10 or later). The tests run it
+against a stand-in index with the documented response shapes, not against Pinecone itself.
+Pinecone is eventually consistent, so a memory may take a moment to show up in a search.
+[`examples/06_adapt_sqlite.py`](examples/06_adapt_sqlite.py) is the same idea over SQLite and
+runs with no account. More detail: [Stores](docs/stores.md#write-your-own-store).
+
 ## Quick tour
 
 ```python
@@ -114,9 +195,7 @@ tools = store.tools(format="anthropic")   # {"name", "description", "input_schem
 result = store.call("recall", {"query": "status updates"})
 ```
 
-## Connect to an existing memory store
-
-### A store served over HTTP
+## Use a served store
 
 `omp.connect()` gives you a served store that you use like a local one, and `sync()` keeps a
 local folder in step with it.
@@ -145,29 +224,6 @@ store.sync(remote, dry_run=True)   # the receipts both ways, nothing stored, no 
 `introspection`, `jwt`). `omp.RemoteError` says what went wrong when a store is unreachable or
 refuses a request. Details: [Remote stores and sync](docs/remote-and-sync.md).
 
-### Your own memory system
-
-Wrap the storage you already have by subclassing `omp.Store`:
-
-```python
-import omp
-
-class MyStore(omp.Store):
-    def save(self, memory): ...    # store the current revision under memory.key
-    def load(self, key): ...       # -> Memory or None
-    def remove(self, key): ...
-    def all(self): ...             # -> iterable of Memory
-    def search(self, query, limit): ...   # optional; the default scans all()
-```
-
-`omp.MemoryStore()` keeps everything in memory. A subclass that implements only `save`, `load`,
-`remove` and `all` gets everything else: versions and lineage, branches, deletes, forgets and
-tombstones, export and import, the change feed and the agent tools. Its store state (origin,
-change log, tombstones, branches) is kept in memory unless it also overrides `load_state()` and
-`save_state(state=None)`.
-
-Details: [Stores](docs/stores.md#write-your-own-store).
-
 ## Examples
 
 The scripts in [`examples/`](examples) each run on their own, work in a temporary folder and
@@ -180,6 +236,7 @@ print what they do.
 | [`03_serve_and_sync.py`](examples/03_serve_and_sync.py) | serving a store over HTTP on localhost, using it remotely, and syncing a folder with it |
 | [`04_mcp_server.py`](examples/04_mcp_server.py) | serving a folder to MCP clients and calling its tools the way a client does |
 | [`05_agent_tools.py`](examples/05_agent_tools.py) | the `remember` and `recall` tools for an agent, on top of your own storage |
+| [`06_adapt_sqlite.py`](examples/06_adapt_sqlite.py) | adapting an existing database, a SQLite table, into an OMP store that exports, serves and syncs |
 
 ```bash
 python examples/01_folder_store.py
