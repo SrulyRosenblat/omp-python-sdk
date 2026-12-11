@@ -5,6 +5,7 @@ import time
 import pytest
 
 import omp
+from omp.store import MemoryNotFound
 
 
 @pytest.fixture(params=["memory", "folder"])
@@ -523,3 +524,192 @@ def test_feed_round_trip_between_stores(make_store):
     assert b.changes(exclude_source=a.origin)["memories"] == []
     assert outcomes(b.apply(a.changes())) == ["unchanged"]
     assert b.get(m.identifier) == a.get(m.identifier)
+
+
+# mistakes a new user makes: each one says what was wrong
+
+
+def test_missing_memory_is_a_key_error_that_explains_itself(make_store):
+    store = make_store()
+    for call in (store.revise, store.delete, store.forget):
+        with pytest.raises(KeyError) as info:
+            call("nope")
+        assert isinstance(info.value, MemoryNotFound)
+        assert info.value.args[0] == info.value.identifier == "nope"
+        assert str(info.value) == "no memory has the identifier 'nope' in this store"
+
+    m = store.remember("to delete", identifier="gone")
+    store.delete(m.identifier)
+    with pytest.raises(MemoryNotFound, match="'gone' was deleted.*new identifier"):
+        store.revise("gone", "again")
+    with pytest.raises(MemoryNotFound, match="was deleted, so there is nothing to delete"):
+        store.delete("gone")
+    with pytest.raises(ValueError, match="'gone' was deleted; pick another identifier"):
+        store.remember("again", identifier="gone")
+
+    store.forget("gone")
+    with pytest.raises(MemoryNotFound, match="was forgotten"):
+        store.revise("gone", "again")
+    with pytest.raises(ValueError, match="was forgotten and its identifier cannot be used"):
+        store.remember("again", identifier="gone")
+
+    store.remember("here", identifier="here")
+    with pytest.raises(ValueError, match="already exists; use revise"):
+        store.remember("twice", identifier="here")
+
+
+def test_remember_and_revise_reject_bad_arguments(make_store):
+    store = make_store()
+    with pytest.raises(TypeError, match="text to remember as a string, not NoneType"):
+        store.remember(None)
+    with pytest.raises(TypeError, match="not int"):
+        store.remember(123)
+    with pytest.raises(TypeError, match=r"unknown field 'titel'.*extra="):
+        store.remember("x", titel="T")
+    with pytest.raises(TypeError, match="cannot set 'origin'"):
+        store.remember("x", origin="store:other")
+    with pytest.raises(TypeError, match="tags must be a list"):
+        store.remember("x", tags="preference")
+    with pytest.raises(TypeError, match="by= must be a contributor id"):
+        store.remember("x", by=5)
+    with pytest.raises(ValueError, match="needs a non-empty string 'id'"):
+        store.remember("x", by={"kind": "human"})
+    assert len(store) == 0  # nothing was written by any of the failed calls
+
+    m = store.remember("x", extra={"x.note": 1}, by={"id": "user:jordan"})
+    assert m.extra["x.note"] == 1 and m.provenance[0]["kind"] == "human"
+    with pytest.raises(TypeError, match="new body as a string"):
+        store.revise(m.identifier, 5)
+    with pytest.raises(TypeError, match="cannot set 'bogus'"):
+        store.revise(m.identifier, "y", bogus=1)
+    with pytest.raises(TypeError, match="identifier must be a string"):
+        store.revise(["a"], "y")
+    with pytest.raises(ValueError, match="not 'because'"):
+        store.forget(m.identifier, reason="because")
+    assert store.get(m.identifier).version == m.version
+
+
+def test_a_memory_works_wherever_an_identifier_does(make_store):
+    store = make_store()
+    m = store.remember("first")
+    assert store.get(m) == m
+    r = store.revise(m, "second")
+    assert r.identifier == m.identifier and store.get(m).body == "second"
+    assert store.branches(m) == []
+    store.delete(r)
+    assert store.get(m) is None
+    assert store.forget(m)["identifier"] == m.identifier
+
+
+def test_store_is_a_collection_of_its_current_memories(make_store):
+    store = make_store()
+    assert len(store) == 0 and list(store) == [] and "x" not in store
+    assert bool(store) is True  # an empty store is still a store
+    a = store.remember("alpha")
+    b = store.remember("beta", valid_until="2001-01-01T00:00:00Z")
+    c = store.remember("gamma")
+    store.delete(c.identifier)
+    assert len(store) == 2
+    assert sorted(m.body for m in store) == ["alpha", "beta"]
+    assert a.identifier in store and a in store and b.identifier in store
+    assert c.identifier not in store and 5 not in store and None not in store
+
+
+def test_memory_store_repr():
+    store = omp.MemoryStore()
+    assert repr(store) == "MemoryStore(0 memories)"
+    store.remember("one")
+    assert repr(store) == "MemoryStore(1 memory)"
+
+
+def test_recall_arguments(make_store):
+    store = make_store()
+    for n in range(12):
+        store.remember(f"note {n}")
+    assert len(store.recall("note")) == 10
+    assert len(store.recall("note", limit=None)) == 12
+    assert len(store.recall(None, limit=3)) == 3
+    assert store.recall("note", limit=0) == []
+    with pytest.raises(ValueError, match="limit must be 0 or more"):
+        store.recall("note", limit=-1)  # used to drop the last match silently
+    with pytest.raises(TypeError, match="limit must be an integer or None, not '3'"):
+        store.recall("note", limit="3")
+    with pytest.raises(TypeError, match="query as a string"):
+        store.recall(5)
+
+
+def test_call_reports_bad_tool_arguments():
+    store = omp.MemoryStore()
+    with pytest.raises(ValueError, match="needs a 'body' argument"):
+        store.call("remember", {})
+    with pytest.raises(ValueError, match="'tags' argument must be a list"):
+        store.call("remember", {"body": "x", "tags": "preference"})
+    with pytest.raises(ValueError, match="'limit' argument must be an integer, not 'many'"):
+        store.call("recall", {"query": "x", "limit": "many"})
+    with pytest.raises(TypeError, match="arguments as a dict, not str"):
+        store.call("recall", '{"query": "x"}')
+    with pytest.raises(ValueError, match="unknown tool 'forget'; the tools are"):
+        store.call("forget", {})
+    with pytest.raises(KeyError) as info:
+        store.call("remember", {"body": "x", "identifier": "nope"})
+    assert info.value.args[0] == "nope"
+    assert store.call("recall", None) == [] and len(store) == 0
+
+
+def test_apply_accepts_memory_objects_and_rejects_other_types(make_store):
+    store = make_store()
+    one = omp.Memory("one", origin="store:elsewhere", version="rv-1")
+    two = omp.Memory("two", origin="store:elsewhere", version="rv-1")
+    assert outcomes(store.apply(one)) == ["accepted"]
+    assert outcomes(store.apply([one, two, two.to_dict()])) == [
+        "unchanged",
+        "accepted",
+        "unchanged",
+    ]
+    assert store.get(two.identifier).body == "two"
+    with pytest.raises(TypeError, match="not NoneType"):
+        store.apply(None)
+    with pytest.raises(TypeError, match="not str; use import_from"):
+        store.apply("backup.omp.json")
+    assert outcomes(store.apply({"manifest": "junk", "memories": [5]})) == ["rejected"]
+
+
+def test_import_from_says_what_the_source_is_instead(make_store, tmp_path):
+    store = make_store()
+    files = tmp_path / "files"
+    files.mkdir()
+    with pytest.raises(TypeError, match="not NoneType"):
+        store.import_from(None)
+    with pytest.raises(FileNotFoundError):
+        store.import_from(files / "nope.json")
+    with pytest.raises(IsADirectoryError, match=r"import_from\(omp.open\(path\)\)"):
+        store.import_from(files)
+    (files / "note.md").write_text("just a note\n")
+    with pytest.raises(ValueError, match=r"note.md is not an export file.*omp.load"):
+        store.import_from(files / "note.md")
+    (files / "one.json").write_text(json.dumps(omp.Memory("one").to_dict()))
+    with pytest.raises(ValueError, match="holds one memory, not an export"):
+        store.import_from(files / "one.json")
+    (files / "text.json").write_text('"hello"')
+    with pytest.raises(ValueError, match="holds a JSON str"):
+        store.import_from(files / "text.json")
+    assert outcomes(store.apply(omp.load(files / "one.json"))) == ["accepted"]
+    assert outcomes(store.import_from({"manifest": None, "memories": []})) == []
+
+
+def test_cursor_expired_says_where_cursors_come_from():
+    store = omp.MemoryStore()
+    with pytest.raises(omp.CursorExpired, match=r"cursor 'bogus' was not issued.*store.head"):
+        store.changes(since="bogus")
+    with pytest.raises(omp.CursorExpired, match="cursor 3 "):
+        store.wait(3, 0)
+
+
+def test_half_written_subclass_names_the_missing_method():
+    class Half(omp.Store):
+        def all(self):
+            return []
+
+    with pytest.raises(NotImplementedError, match=r"Half must implement load\(key\)"):
+        Half().remember("x")
+    assert repr(Half()) == "Half()" and Half().recall("x") == []

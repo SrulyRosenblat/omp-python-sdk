@@ -5,6 +5,9 @@ and `GET /omp/body`. It speaks plain HTTP; anywhere but loopback, put it behind 
 proxy that terminates TLS and pass the address clients use as `public_url`.
 """
 
+from __future__ import annotations
+
+import errno
 import hashlib
 import json
 import math
@@ -22,6 +25,7 @@ MAX_WAIT = 25  # seconds a pull may be held open
 MAX_PAGE = 100  # items per page of the feed
 MAX_BODY = 16 * 1024 * 1024  # bytes a push may carry (Server.max_body)
 IDEMPOTENCY_SECONDS = 24 * 3600  # how long a push answer is kept for its Idempotency-Key
+REQUEST_TIMEOUT = 60  # seconds a client may stall while sending a request or taking the answer
 CAPABILITIES = ["sync/pull", "sync/wait", "sync/push", "sync/body"]
 WELL_KNOWN = "/.well-known/oauth-protected-resource"
 
@@ -40,6 +44,37 @@ class _HTTPServer(ThreadingHTTPServer):
 
 class _HTTPServer6(_HTTPServer):
     address_family = socket.AF_INET6
+
+
+def _bind(host, port, handler):
+    """An HTTP server bound to (host, port), with errors that say what to do about them."""
+    if not isinstance(host, str) or not host:
+        raise TypeError(f"host must be a string such as '127.0.0.1', not {host!r}")
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
+        raise ValueError(
+            f"port must be an integer from 0 to 65535 (0 picks a free one), not {port!r}"
+        )
+    cls = _HTTPServer6 if ":" in host else _HTTPServer
+    try:
+        return cls((host, port), handler)
+    except OSError as e:
+        hint = ""
+        if e.errno == errno.EADDRINUSE:
+            hint = "; something else is using that port, pass another or port=0 for a free one"
+        elif e.errno == errno.EACCES:
+            hint = "; ports below 1024 need privileges, pass a higher one"
+        reason = e.strerror or str(e)
+        raise OSError(e.errno, f"cannot serve on {host}:{port}: {reason}{hint}") from e
+
+
+def _check_store(store, needs, caller):
+    """Refuse at once what is plainly not a store (a path, say), not at the first request."""
+    missing = [name for name in needs if not hasattr(store, name)]
+    if missing:
+        raise TypeError(
+            f"{caller} needs a store, such as omp.open(path) or omp.MemoryStore(), "
+            f"not {type(store).__name__}"
+        )
 
 
 def _needs(item, is_memory):
@@ -108,15 +143,29 @@ def _token_scopes(verify, headers):
 
 
 class Server:
-    """A store served over HTTP on a background thread. Use `omp.serve()`."""
+    """A store served over HTTP on a background thread. Use `omp.serve()`.
 
-    def __init__(self, store, host="127.0.0.1", port=0, auth=None, public_url=None):
+    `url` is where it listens and `port` its port; `public_url` the address clients are
+    told (the same unless given). `max_body` caps a push in bytes and `request_timeout`
+    the seconds a client may stall mid-request. The port is bound on construction;
+    `start()` begins answering and `close()` stops, or use it as a context manager.
+    """
+
+    def __init__(
+        self,
+        store,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        auth=None,
+        public_url: str | None = None,
+    ):
+        _check_store(store, ("changes", "apply", "state"), "omp.serve()")
         self._verify = _verifier(auth, host)
         self.store = store
         self.max_body = MAX_BODY
+        self.request_timeout = REQUEST_TIMEOUT
         self.authorization_servers = list(getattr(auth, "authorization_servers", None) or [])
-        cls = _HTTPServer6 if ":" in host else _HTTPServer
-        self._httpd = cls((host, port), _Handler)
+        self._httpd = _bind(host, port, _Handler)
         self._httpd.app = self
         self.port = self._httpd.server_address[1]
         self.url = f"http://{f'[{host}]' if ':' in host else host}:{self.port}"
@@ -131,15 +180,21 @@ class Server:
         """Where the protected resource metadata (RFC 9728) is advertised."""
         return oauth._well_known(self.public_url, "oauth-protected-resource")
 
-    def start(self):
-        self._thread = threading.Thread(
-            target=self._httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True
-        )
-        self._thread.start()
+    def start(self) -> Server:
+        """Begin answering on a background thread; returns the server. A second call does
+        nothing, and a closed server cannot be started again."""
+        if self._closed:
+            raise RuntimeError(f"{self!r} is closed; call omp.serve() for a new one")
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True
+            )
+            self._thread.start()
         return self
 
-    def close(self):
-        """Stop answering. Held pulls end at once."""
+    def close(self) -> None:
+        """Stop answering and free the port. Held pulls end at once; a second call does
+        nothing."""
         if self._closed:
             return
         self._closed = True
@@ -149,14 +204,15 @@ class Server:
             self._thread.join()
         self._httpd.server_close()
 
-    def __enter__(self):
+    def __enter__(self) -> Server:
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, *exc) -> None:
         self.close()
 
     def __repr__(self):
-        return f"Server({self.url!r})"
+        state = ", closed" if self._closed else "" if self._thread else ", not started"
+        return f"Server({self.url!r}{state})"
 
     # auth
 
@@ -185,7 +241,8 @@ class Server:
 
     # endpoints
 
-    def info(self):
+    def info(self) -> dict:
+        """The answer to `GET /omp/info`."""
         return {
             "protocol_version": PROTOCOL_VERSION,
             "origin": self.store.origin,
@@ -199,7 +256,8 @@ class Server:
             },
         }
 
-    def pull(self, query):
+    def pull(self, query: dict) -> dict:
+        """The answer to `GET /omp/changes` for the query parameters `since`, `limit`, `wait`."""
         since = query.get("since") or None
         try:
             limit = int(query.get("limit") or MAX_PAGE)
@@ -223,7 +281,9 @@ class Server:
             raise _Fail(410, "cursor_expired", "the cursor is not from this feed") from None
         return page
 
-    def push(self, body, scopes, token, query, key):
+    def push(self, body, scopes, token, query: dict, key: str | None) -> dict:
+        """The answer to `POST /omp/changes`: apply what `scopes` allow of the delta `body`.
+        `token` and the Idempotency-Key `key` name the slot a replay is answered from."""
         dry_run = (query.get("dry_run") or "").lower() in ("1", "true", "yes")
         _validate(body)
         store = self.store
@@ -263,7 +323,8 @@ class Server:
                 self._idempotency[slot] = (now, answer)
             return answer
 
-    def body(self, query):
+    def body(self, query: dict) -> dict:
+        """The answer to `GET /omp/body` for the query `origin`, `identifier`, `version`."""
         origin, identifier, version = (query.get(k) for k in ("origin", "identifier", "version"))
         if not identifier or not version:
             raise _Fail(400, "invalid", "identifier and version are required")
@@ -298,11 +359,30 @@ def _wire_receipt(receipt):
     return receipt
 
 
+def _read_exactly(handler, length):
+    """The `length` bytes of a request body; a client that stalls or stops short is a 408/400."""
+    if length <= 0:
+        return b""
+    try:
+        raw = handler.rfile.read(length)
+    except TimeoutError:
+        handler.close_connection = True
+        raise _Fail(408, "timeout", "the request body did not arrive in time") from None
+    if len(raw) < length:
+        handler.close_connection = True
+        raise _Fail(400, "invalid", "the body is shorter than its Content-Length")
+    return raw
+
+
 class _Handler(BaseHTTPRequestHandler):
     server_version = "omp-sdk"
 
     def log_message(self, *args):
         pass
+
+    def setup(self):
+        self.timeout = self.server.app.request_timeout  # a stalled client frees its thread
+        super().setup()
 
     def do_GET(self):
         self._handle("GET")
@@ -337,7 +417,7 @@ class _Handler(BaseHTTPRequestHandler):
         if length > limit:
             self.close_connection = True
             raise _Fail(413, "too_large", f"the request is larger than {limit} bytes")
-        raw = self.rfile.read(length) if length > 0 else b""
+        raw = _read_exactly(self, length)
         try:
             return json.loads(raw)
         except ValueError:
@@ -369,22 +449,40 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, app.body(query))
             if path.startswith("/omp/"):
                 raise _Fail(501, "unsupported", f"{method} {path} is not offered by this store")
-            raise _Fail(404, "not_found", f"nothing at {path}")
+            raise _Fail(
+                404, "not_found", f"nothing at {path}; this store's endpoints are under /omp/"
+            )
         except _Fail as e:
-            self._send(e.status, {"error": e.code, "message": e.message}, e.headers)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+            try:
+                self._send(e.status, {"error": e.code, "message": e.message}, e.headers)
+            except OSError:
+                self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True  # the client went away or stalled: no one to answer
         except Exception as e:  # a bug here must not kill the connection without an answer
             self._send(500, {"error": "internal", "message": f"{type(e).__name__}: {e}"})
 
 
-def serve(store, host="127.0.0.1", port=0, auth=None, public_url=None, block=False):
+def serve(
+    store,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    auth=None,
+    public_url: str | None = None,
+    block: bool = False,
+) -> Server:
     """Serve `store` over the sync binding and return the running `Server`.
 
-    `auth` is None (loopback only), a dict of token -> scopes, or a verifier such as
-    `omp.oauth.introspection(...)` or `omp.oauth.jwt(...)`. `public_url` is the address
-    clients use when the server sits behind a TLS-terminating proxy. With `block=True`
-    the call serves in this thread until interrupted.
+    `port=0` lets the OS pick a free port; read it from `server.port` or `server.url`.
+    `auth` is None (loopback only), a dict of token -> list of scopes (`omp:read`,
+    `omp:write`, `omp:forget`), or a verifier such as `omp.oauth.introspection(...)` or
+    `omp.oauth.jwt(...)`. `public_url` is the address clients use when the server sits
+    behind a TLS-terminating proxy. With `block=True` the call serves in this thread
+    until interrupted (Ctrl-C), then closes; otherwise stop it with `server.close()` or
+    a `with` block.
+
+    Raises ValueError for a non-loopback `host` without `auth`, TypeError for something
+    that is not a store, and OSError when the port cannot be bound.
     """
     server = Server(store, host=host, port=port, auth=auth, public_url=public_url)
     if not block:

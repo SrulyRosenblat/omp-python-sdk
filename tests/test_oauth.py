@@ -538,3 +538,80 @@ def test_challenge():
     )
     parsed = oauth._parse_challenge(oauth.challenge(url, error="invalid_token", scope="omp:read"))
     assert parsed == {"resource_metadata": url, "error": "invalid_token", "scope": "omp:read"}
+
+
+# --- mistakes: clear errors, useful reprs --------------------------------------------------
+
+
+def test_static_tokens_refuses_scopes_given_as_one_string():
+    with pytest.raises(TypeError, match="list of strings"):
+        oauth.static_tokens({"secret": "omp:read"})
+    with pytest.raises(TypeError, match="non-empty string"):
+        oauth.static_tokens({1: ["omp:read"]})
+    with pytest.raises(TypeError, match="non-empty string"):
+        oauth.static_tokens({"": ["omp:read"]})
+    with pytest.raises(TypeError, match="must be a dict"):
+        oauth.static_tokens(["secret"])
+    assert oauth.static_tokens({"secret": ("omp:read",)})("secret") == ["omp:read"]
+
+
+def test_client_side_arguments_are_checked_at_once():
+    for client_id, secret in ((None, "s"), ("id", None), ("", "s"), ("id", 5)):
+        with pytest.raises(TypeError, match="must be a non-empty string"):
+            oauth.client_credentials(client_id, secret, token_url="http://127.0.0.1:9/token")
+    for timeout in (0, -1, None, "300"):
+        with pytest.raises(ValueError, match="timeout must be a positive number"):
+            oauth.login(cache=None, timeout=timeout)
+    with pytest.raises(TypeError, match="open_browser"):
+        oauth.login(cache=None, open_browser=None)
+
+
+def test_reprs_name_the_server_and_never_a_secret(tmp_path):
+    cc = oauth.client_credentials("svc", "s3cret-value", token_url="http://127.0.0.1:9/token")
+    assert repr(cc).startswith("ClientCredentials('svc'") and "127.0.0.1:9/token" in repr(cc)
+    assert "discovered from the store" in repr(oauth.client_credentials("svc", "s3cret-value"))
+    person = oauth.login("app", cache=str(tmp_path / "tokens.json"))
+    assert repr(person).startswith("Login('app'") and "tokens.json" in repr(person)
+    checker = oauth.introspection("http://127.0.0.1:9/introspect", "rs", "s3cret-value")
+    assert repr(checker) == "Introspection('http://127.0.0.1:9/introspect', client_id='rs')"
+    for thing in (cc, checker):
+        assert "s3cret-value" not in repr(thing)
+
+
+def test_unreachable_authorization_server_says_what_to_check():
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    auth = oauth.client_credentials("svc", "secret", token_url=f"http://127.0.0.1:{port}/token")
+    with pytest.raises(oauth.OAuthError, match="nothing is listening there") as info:
+        auth.token("http://127.0.0.1:8800")
+    assert info.value.url == f"http://127.0.0.1:{port}/token"
+
+
+def test_discovery_without_metadata_says_what_to_pass(auth):
+    with pytest.raises(oauth.OAuthError, match=r"pass issuer=.*token= to omp.connect\(\)"):
+        oauth.client_credentials("svc", "s3cret").token(auth.issuer)  # not a protected resource
+
+
+def test_an_answer_that_is_not_http_is_an_oauth_error():
+    import socket
+    import threading
+
+    with socket.socket() as rude:
+        rude.bind(("127.0.0.1", 0))
+        rude.listen(1)
+
+        def talk():
+            conn, _ = rude.accept()
+            conn.recv(1000)
+            conn.sendall(b"220 smtp ready\r\n")
+            conn.close()
+
+        thread = threading.Thread(target=talk, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{rude.getsockname()[1]}/token"
+        with pytest.raises(oauth.OAuthError, match="token endpoint request"):
+            oauth.client_credentials("svc", "secret", token_url=url).token("http://127.0.0.1:1")
+        thread.join()

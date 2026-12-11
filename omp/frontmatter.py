@@ -5,7 +5,16 @@ The reader handles plain and quoted scalars, flow lists and maps, block lists an
 maps, lists of maps and `|` / `>` block strings. Timestamps stay strings. The
 writer puts one key per line and writes nested values as JSON flow syntax, which
 is valid YAML.
+
+    meta, body = frontmatter.split(text)      # (dict or None, str)
+    text = frontmatter.join(meta, body)
+    meta = frontmatter.parse("title: Hello\ntags: [a, b]\n")
+    text = frontmatter.dump({"title": "Hello", "tags": ["a", "b"]})
+
+Anything the reader cannot make sense of raises ValueError.
 """
+
+from __future__ import annotations
 
 import json
 import re
@@ -20,12 +29,26 @@ _PLAIN_SAFE = re.compile(r"^[A-Za-z0-9_/.][A-Za-z0-9_ ./:@+()=-]*$")
 _YAML11_WORDS = {"yes", "no", "on", "off", "y", "n"}
 
 
-def split(text):
+def _need_str(name, text):
+    if not isinstance(text, str):
+        hint = "; decode it first, e.g. data.decode('utf-8')" if isinstance(text, bytes) else ""
+        raise TypeError(f"{name}() needs a string, not {type(text).__name__}{hint}")
+
+
+def _need_map(name, meta):
+    if not isinstance(meta, dict):
+        raise TypeError(f"{name}() needs a dict of metadata, not {type(meta).__name__}")
+
+
+def split(text: str) -> tuple[dict | None, str]:
     """Split a document into (metadata dict or None, body).
 
     Front matter is YAML between `---` lines at the very top. One blank line
-    after the closing `---` is a separator and not part of the body.
+    after the closing `---` is a separator and not part of the body. A document
+    without front matter comes back as `(None, text)`; front matter that cannot
+    be read raises ValueError.
     """
+    _need_str("split", text)
     if not (text.startswith("---\n") or text.startswith("---\r\n")):
         return None, text
     lines = text.splitlines(keepends=True)
@@ -41,16 +64,22 @@ def split(text):
     return None, text
 
 
-def join(meta, body):
-    """Render metadata and a body as a front-matter document."""
+def join(meta: dict, body: str) -> str:
+    """Render metadata and a body as a front-matter document: `join({"title": "Hi"}, "text")`."""
+    _need_map("join", meta)
+    _need_str("join", body)
     return "---\n" + dump(meta) + "---\n\n" + body
 
 
 # reading
 
 
-def parse(text):
-    """Parse a YAML-subset document whose top level is a map."""
+def parse(text: str) -> dict:
+    """Parse a YAML-subset document whose top level is a map; ValueError if it cannot be read.
+
+    An empty document is `{}`: `parse("title: Hello\ntags: [a, b]\n")`.
+    """
+    _need_str("parse", text)
     lines = []
     for raw in text.splitlines():
         stripped = raw.strip()
@@ -179,7 +208,13 @@ def _strip_comment(text):
 
 def _flow_or_scalar(text):
     if text[0] in "[{":
-        value, pos = _flow(text, 0)
+        try:
+            value, pos = _flow(text, 0)
+        except IndexError:
+            closer = "]" if text[0] == "[" else "}"
+            raise ValueError(
+                f"flow value is not closed (missing {closer!r} or a closing quote): {text!r}"
+            ) from None
         if text[pos:].strip():
             raise ValueError(f"unexpected text after flow value: {text!r}")
         return value
@@ -200,11 +235,15 @@ def _flow(text, pos):
         out = []
         pos = _skip(text, pos + 1)
         while text[pos] != "]":
+            start = pos
             item, pos = _flow(text, pos)
             out.append(item)
             pos = _skip(text, pos)
             if text[pos] == ",":
                 pos = _skip(text, pos + 1)
+            elif pos == start or text[pos] != "]":
+                # nothing was read, or a stray '}' / ':' stopped the item: never loop on it
+                raise ValueError(f"expected ',' or ']' in flow list: {text!r}")
         return out, pos + 1
     if ch == "{":
         out = {}
@@ -277,8 +316,12 @@ def _scalar(token, key=False):
 # writing
 
 
-def dump(meta):
-    """Write a map as YAML, one key per line, nested values as JSON flow syntax."""
+def dump(meta: dict) -> str:
+    """Write a map as YAML, one key per line, nested values as JSON flow syntax.
+
+    `dump({"title": "Hello", "tags": ["a"]})` is `'title: Hello\ntags: ["a"]\n'`.
+    """
+    _need_map("dump", meta)
     out = []
     for key, value in meta.items():
         out.append(f"{_plain_or_quoted(str(key), key=True)}: {_dump_value(value)}\n")
@@ -294,7 +337,13 @@ def _dump_value(value):
         return json.dumps(value)
     if isinstance(value, str):
         return _plain_or_quoted(value)
-    return json.dumps(value, ensure_ascii=False)
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except TypeError as e:
+        raise TypeError(
+            f"cannot write a {type(value).__name__} as front matter; "
+            "use strings, numbers, booleans, None, lists and dicts"
+        ) from e
 
 
 def _plain_or_quoted(text, key=False):

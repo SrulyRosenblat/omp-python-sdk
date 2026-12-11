@@ -420,3 +420,60 @@ def test_official_client_over_http(tmp_path):
 
         identifier = _official(run)
     assert store.get(identifier).provenance[0]["id"] == "agent:mcp-client"
+
+
+# mistakes: clear refusals, clean stops
+
+
+def test_tool_name_must_be_a_string_and_unknown_tools_list_the_known():
+    h = omp_mcp.Handler(omp.MemoryStore())
+    for name in (None, ["recall"], 5):
+        reply = h.handle(rpc(1, "tools/call", {"name": name, "arguments": {}}))
+        assert reply["error"]["code"] == omp_mcp.INVALID_PARAMS
+        assert "name of a tool" in reply["error"]["message"]
+    reply = h.handle(call(2, "forget", {}))
+    assert reply["error"]["code"] == omp_mcp.INVALID_PARAMS
+    assert "unknown tool: forget (this server has recall, remember)" in reply["error"]["message"]
+
+
+def test_serve_mcp_refuses_bad_arguments():
+    store = omp.MemoryStore()
+    with pytest.raises(TypeError, match="needs a store"):
+        omp.serve_mcp("./memory", port=0)
+    with pytest.raises(TypeError, match="needs a store"):
+        omp_mcp.Handler("./memory")
+    with pytest.raises(ValueError, match="port must be an integer"):
+        omp.serve_mcp(store, port="8765")
+    with omp.serve_mcp(store, port=0) as server:
+        with pytest.raises(OSError, match=r"cannot serve on 127.0.0.1:\d+.*port=0"):
+            omp.serve_mcp(store, port=server.port)
+
+
+def test_mcp_server_lifecycle_and_repr():
+    server = omp.serve_mcp(omp.MemoryStore(), port=0)
+    assert repr(server) == f"MCPServer('{server.url}')"
+    assert "agent:mcp-client" in repr(server.handler)
+    assert server.start() is server
+    with pytest.raises(RuntimeError, match="already serving"):
+        server.serve_forever()
+    assert post(server.url, rpc(1, "ping"))[0] == 200
+    server.close()
+    server.close()
+    assert repr(server) == f"MCPServer('{server.url}', closed)"
+    with pytest.raises(RuntimeError, match="is closed"):
+        server.start()
+    with pytest.raises(RuntimeError, match="is closed"):
+        server.serve_forever()
+
+
+def test_http_stalled_client_is_answered_408():
+    import socket
+
+    with omp.serve_mcp(omp.MemoryStore(), port=0) as server:
+        server.request_timeout = 0.3
+        with socket.create_connection(("127.0.0.1", server.port)) as s:
+            s.sendall(b"POST /mcp HTTP/1.1\r\nContent-Length: 100\r\n\r\n{")
+            s.settimeout(10)
+            answer = s.recv(4096)  # the status line is enough
+        assert answer.startswith(b"HTTP/1.0 408")
+        assert post(server.url, rpc(1, "ping"))[0] == 200

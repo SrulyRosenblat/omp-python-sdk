@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 import omp
 from omp import frontmatter
 
@@ -153,3 +155,43 @@ def test_state_is_json(tmp_path):
     store.state["peers"]["https://example.com"] = {"cursor": "c"}
     store.save_state()
     assert omp.open(tmp_path).state["peers"] == {"https://example.com": {"cursor": "c"}}
+
+
+def test_open_rejects_a_file_and_a_non_path(tmp_path):
+    (tmp_path / "export.json").write_text("{}")
+    with pytest.raises(NotADirectoryError, match="is a file, not a folder.*omp.load"):
+        omp.open(tmp_path / "export.json")
+    with pytest.raises(TypeError, match="folder path, not NoneType"):
+        omp.open(None)
+    assert not (tmp_path / "export.json").is_dir()
+
+
+def test_repr_and_collection_protocol(tmp_path):
+    store = omp.open(tmp_path / "memory")
+    assert repr(store) == f"FolderStore({str(tmp_path / 'memory')!r})"
+    assert len(store) == 0 and list(store) == [] and store
+    (tmp_path / "memory" / "MEMORY.md").write_text("plain notes\n")
+    m = store.remember("User prefers concise answers.", title="Answer style")
+    assert len(store) == 2
+    assert m.identifier in store and "MEMORY.md" in store and "nope" not in store
+    assert {x.identifier for x in store} == {m.identifier, "MEMORY.md"}
+
+
+def test_corrupt_state_file_is_named(tmp_path):
+    store = omp.open(tmp_path)
+    store.remember("kept")
+    state = tmp_path / ".omp" / "state.json"
+    state.write_text("{broken")
+    with pytest.raises(ValueError, match=r"state\.json is not valid JSON.*Restore"):
+        omp.open(tmp_path).recall("kept")
+    state.write_text("[]")
+    with pytest.raises(ValueError, match="holds a JSON list"):
+        omp.open(tmp_path).recall("kept")
+
+
+def test_file_with_mismatched_flow_brackets_is_skipped_not_hung(tmp_path):
+    (tmp_path / "bad.md").write_text("---\ntags: [a}\n---\n\nbody\n")
+    (tmp_path / "good.md").write_text("fine\n")
+    store = omp.open(tmp_path)
+    assert [m.identifier for m in store.recall("")] == ["good.md"]
+    assert (tmp_path / "bad.md").read_text() == "---\ntags: [a}\n---\n\nbody\n"

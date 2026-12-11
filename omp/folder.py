@@ -1,5 +1,7 @@
 """A store that is a folder of markdown files. A bare folder with a plain `MEMORY.md` works."""
 
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -44,11 +46,32 @@ class FolderStore(Store):
     as memories (proposal U-15) and are rewritten only when the SDK revises them
     or first includes them in the sync feed. A file whose bytes changed since the
     store last wrote or saw it is a hand edit and becomes one new revision.
+
+        store = omp.open("./memory")       # the same as omp.FolderStore("./memory")
+        store.remember("User prefers concise answers.", title="Answer style")
+        # -> ./memory/answer-style.md
+
+    Hidden files and folders are left alone, and a file that is not UTF-8 text or
+    whose front matter cannot be read is skipped, never changed.
     """
 
-    def __init__(self, root):
+    def __init__(self, root: str | os.PathLike) -> None:
+        if not isinstance(root, (str, os.PathLike)):
+            raise TypeError(
+                f"a folder store needs a folder path, not {type(root).__name__}: "
+                'omp.open("./memory")'
+            )
         self.root = Path(root)
+        if self.root.exists() and not self.root.is_dir():
+            raise NotADirectoryError(
+                f"{self.root} is a file, not a folder; omp.open() takes a folder of memories. "
+                "Use omp.load(path) to read one memory file, or store.import_from(path) "
+                "for an export file"
+            )
         self.root.mkdir(parents=True, exist_ok=True)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({str(self.root)!r})"
 
     # state
 
@@ -56,7 +79,19 @@ class FolderStore(Store):
         path = self.root / STATE_DIR / "state.json"
         if not path.is_file():
             return None
-        return json.loads(path.read_text(encoding="utf-8"))
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError as e:
+            state, problem = None, f"is not valid JSON ({e})"
+        else:
+            problem = f"holds a JSON {type(state).__name__}, not an object"
+        if not isinstance(state, dict):
+            raise ValueError(
+                f"the store state file {path} {problem}. Restore it from a backup; or delete "
+                "it to start again from the memory files alone, which loses the store's origin, "
+                "change log, branches and forget tombstones"
+            )
+        return state
 
     def save_state(self, state=None):
         state = self.state if state is None else state
@@ -222,6 +257,13 @@ def _write(path, data):
     os.replace(tmp, path)
 
 
-def open(path):
-    """Open a folder of markdown memories as a store. The folder is created if missing."""
+def open(path: str | os.PathLike) -> FolderStore:
+    """Open a folder of markdown memories as a store. The folder is created if missing.
+
+        store = omp.open("./memory")
+        store.recall("concise")
+
+    Any folder of text files works, with or without front matter. There is nothing
+    to close: every write is on disk when the call returns.
+    """
     return FolderStore(path)

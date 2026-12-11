@@ -19,12 +19,16 @@ What the store knows beyond the served revision of each memory lives in
 A delete revision is a dict with `"kind": "delete"` and no body.
 """
 
+from __future__ import annotations
+
 import copy
 import json
+import os
 import re
 import secrets
 import threading
 import uuid
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,6 +56,22 @@ class CursorExpired(Exception):
     """The cursor was issued by another feed (or one that was rebuilt). Pull again without it."""
 
 
+class MemoryNotFound(KeyError):
+    """No current memory has this identifier: it never existed, was deleted or was forgotten.
+
+    A KeyError, so `except KeyError` keeps working. `identifier` is what was asked
+    for (also `args[0]`) and `str()` of it says why nothing was found.
+    """
+
+    def __init__(self, identifier, message=None):
+        super().__init__(identifier)
+        self.identifier = identifier
+        self.message = message or f"no memory has the identifier {identifier!r} in this store"
+
+    def __str__(self):
+        return self.message
+
+
 @dataclass
 class ReceiptLine:
     """The outcome for one incoming revision or tombstone."""
@@ -63,7 +83,7 @@ class ReceiptLine:
     reason: str | None = None
     current: list | None = None
 
-    def to_dict(self):
+    def to_dict(self) -> dict:
         """The sync binding's receipt shape."""
         out = {"origin": self.origin, "identifier": self.identifier}
         if self.version is not None:
@@ -77,26 +97,35 @@ class ReceiptLine:
 
 
 class Receipt:
-    """What an import or a push did, one line per item."""
+    """What an import or a push did, one `ReceiptLine` per item.
 
-    def __init__(self, lines, dry_run=False):
+        receipt = store.import_from("backup.omp.json")
+        for line in receipt:
+            print(line.identifier, line.outcome, line.reason)
+
+    Iterable, indexable and sized; `lines` is the list itself. `dry_run` is True
+    when nothing was stored. An empty receipt is falsy.
+    """
+
+    def __init__(self, lines: Iterable[ReceiptLine], dry_run: bool = False) -> None:
         self.lines = list(lines)
         self.dry_run = dry_run
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[ReceiptLine]:
         return iter(self.lines)
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.lines)
 
     def __getitem__(self, index):
         return self.lines[index]
 
-    def outcomes(self):
-        """The outcome of every line, in order."""
+    def outcomes(self) -> list[str]:
+        """The outcome of every line, in order: `["accepted", "unchanged", ...]`."""
         return [line.outcome for line in self.lines]
 
-    def to_dict(self):
+    def to_dict(self) -> dict:
+        """The sync binding's shape: `{"receipts": [...], "dry_run": bool}`."""
         return {
             "receipts": [line.to_dict() for line in self.lines],
             "dry_run": self.dry_run,
@@ -189,13 +218,24 @@ def _new_version():
     return "rv-" + secrets.token_hex(6)
 
 
-def contributor(by, contribution):
-    """A provenance entry for `by` (a string id or a dict). The kind comes from the prefix."""
+def contributor(by: str | dict, contribution: str) -> dict:
+    """A provenance entry for `by` (a string id or a dict). The kind comes from the prefix.
+
+    `contributor("user:jordan", "authored")` is a `human` entry; `agent:` and
+    `model:` give `agent`, anything else `system`. A dict needs an `id`.
+    """
     if isinstance(by, dict):
+        if not isinstance(by.get("id"), str) or not by["id"]:
+            raise ValueError(f"by= as a dict needs a non-empty string 'id', got {by!r}")
         entry = dict(by)
-        entry.setdefault("kind", _kind(str(entry.get("id", ""))))
-    else:
+        entry.setdefault("kind", _kind(entry["id"]))
+    elif isinstance(by, str) and by:
         entry = {"id": by, "kind": _kind(by)}
+    else:
+        raise TypeError(
+            "by= must be a contributor id such as 'user:jordan' or 'agent:notes', "
+            f"or a dict with an 'id', not {by!r}"
+        )
     entry.setdefault("contribution", contribution)
     entry.setdefault("at", now())
     return entry
@@ -270,29 +310,67 @@ def _u10(tomb):
     return out
 
 
+def _text(name, value, what):
+    """Raise TypeError unless `value` is a string. `what` says what belongs there."""
+    if not isinstance(value, str):
+        raise TypeError(f"{name} needs {what} as a string, not {type(value).__name__}")
+
+
+def _limit(limit):
+    """A recall limit as given: None (no limit) or a non-negative integer."""
+    if limit is None:
+        return None
+    if not _is_int(limit):
+        raise TypeError(f"limit must be an integer or None, not {limit!r}")
+    if limit < 0:
+        raise ValueError(f"limit must be 0 or more, not {limit}")
+    return limit
+
+
 class Store:
-    """A memory store. Subclasses implement storage; everything else lives here."""
+    """A memory store. Subclasses implement storage; everything else lives here.
+
+        store = omp.MemoryStore()                 # or omp.open("./memory")
+        m = store.remember("User prefers concise answers.", tags=["preference"])
+        store.recall("concise")                   # [Memory(...)]
+        store.revise(m.identifier, "User prefers short answers.")
+
+    Wherever an identifier is asked for, the Memory itself works too. `len(store)`,
+    `for m in store` and `identifier in store` go over the current memories.
+
+    To put your own memory system behind this API, subclass and implement `save`,
+    `load`, `remove` and `all` (and `search`, to rank recall your own way).
+    """
 
     # storage: the part a subclass supplies
 
-    def save(self, memory):
+    def _unimplemented(self, method):
+        return NotImplementedError(
+            f"{type(self).__name__} must implement {method}; a Store subclass supplies save(), "
+            "load(), remove() and all(). Use omp.MemoryStore() or omp.open(path) for a ready one"
+        )
+
+    def save(self, memory: Memory) -> None:
         """Store `memory` as the current revision under `memory.key`."""
-        raise NotImplementedError
+        raise self._unimplemented("save(memory)")
 
-    def load(self, key):
+    def load(self, key: str) -> Memory | None:
         """Return the Memory stored under `key`, or None."""
-        raise NotImplementedError
+        raise self._unimplemented("load(key)")
 
-    def remove(self, key):
+    def remove(self, key: str) -> None:
         """Drop whatever is stored under `key`."""
-        raise NotImplementedError
+        raise self._unimplemented("remove(key)")
 
-    def all(self):
+    def all(self) -> Iterable[Memory]:
         """Every stored Memory."""
-        raise NotImplementedError
+        raise self._unimplemented("all()")
 
-    def search(self, query, limit):
-        """Memories matching `query`, best first. The default is a keyword scan of `all()`."""
+    def search(self, query: str, limit: int | None) -> list[Memory]:
+        """Memories matching `query`, best first. The default is a keyword scan of `all()`.
+
+        An empty query matches everything; `limit=None` means no limit.
+        """
         words = re.findall(r"\w+", (query or "").lower())
         scored = []
         for m in self.all():
@@ -303,11 +381,11 @@ class Store:
         scored.sort(key=lambda pair: -pair[0])
         return [m for _, m in scored[:limit]]
 
-    def load_state(self):
+    def load_state(self) -> dict | None:
         """Return the saved state dict, or None. In memory by default."""
         return copy.deepcopy(self.__dict__.get("_saved_state"))
 
-    def save_state(self, state=None):
+    def save_state(self, state: dict | None = None) -> None:
         """Persist `state` (default: `self.state`). In memory by default."""
         state = self.state if state is None else state
         self.__dict__["_saved_state"] = json.loads(json.dumps(state))
@@ -327,7 +405,8 @@ class Store:
         return self.__dict__.setdefault("_condition", threading.Condition(self.lock))
 
     @property
-    def state(self):
+    def state(self) -> dict:
+        """What the store knows beyond its memories (see the module docstring). JSON-ready."""
         st = self.__dict__.get("_state")
         if st is None:
             with self.lock:
@@ -350,25 +429,77 @@ class Store:
         return st
 
     @property
-    def origin(self):
+    def origin(self) -> str:
         """This store's origin, `store:<uuid4>`, generated once and kept."""
         return self.state["origin"]
 
     @property
-    def head(self):
-        """The cursor of the newest change."""
+    def head(self) -> str:
+        """The cursor of the newest change: pass it to `changes(since=...)` or `wait()`."""
         with self.lock:
             return self._cursor(self.state["seq"])
 
+    # the store as a collection of its current memories
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}()"
+
+    def __bool__(self) -> bool:
+        # a store is always truthy, so `if store:` never depends on whether it is empty
+        return True
+
+    def __len__(self) -> int:
+        """How many current memories the store holds (deleted and forgotten ones are not)."""
+        with self.lock:
+            self._refresh()
+            return sum(1 for _ in self.all())
+
+    def __iter__(self) -> Iterator[Memory]:
+        """Every current memory, including those past `valid_until`."""
+        with self.lock:
+            self._refresh()
+            return iter(list(self.all()))
+
+    def __contains__(self, identifier) -> bool:
+        """`identifier in store` (or `memory in store`): True when `get()` would find it."""
+        if not isinstance(identifier, (str, Memory)):
+            return False
+        return self.get(identifier) is not None
+
     # local operations
 
-    def remember(self, body, *, by=None, **fields):
-        """Write a new memory and return it."""
+    def remember(self, body: str, *, by: str | dict | None = None, **fields) -> Memory:
+        """Write a new memory and return it.
+
+            m = store.remember("User prefers concise answers.", tags=["preference"],
+                               title="Answer style", by="user:jordan")
+
+        `fields` are the keyword arguments of `Memory` (`title`, `tags`, `identifier`,
+        `path`, `valid_until`, `extra`, ...). `by` adds a provenance entry; without it
+        none is added. Raises ValueError when the identifier is already taken.
+        """
+        _text("remember()", body, "the text to remember")
+        if "origin" in fields:
+            raise TypeError("remember() cannot set 'origin': a new memory gets the store's own")
+        unknown = [name for name in fields if name != "extra" and name not in FIELDS]
+        if unknown:
+            raise TypeError(
+                f"remember() got an unknown field {unknown[0]!r}; the fields are "
+                f"{', '.join(n for n in FIELDS if n != 'body')}. "
+                "Put anything else in extra={...}"
+            )
         with self.lock:
             self._refresh()
             m = Memory(body, origin=self.origin, **fields)
             if self._known(m.key):
-                raise ValueError(f"memory {m.identifier!r} already exists; use revise()")
+                st = self.state
+                if m.key in st["tombstones"]:
+                    why = "was forgotten and its identifier cannot be used again"
+                elif self.load(m.key) is None:
+                    why = "was deleted; pick another identifier"
+                else:
+                    why = "already exists; use revise() to change it"
+                raise ValueError(f"memory {m.identifier!r} {why}")
             if by is not None:
                 m.provenance.append(contributor(by, "authored"))
             self._stamp(m)
@@ -384,42 +515,62 @@ class Store:
             )
             return m
 
-    def get(self, identifier):
-        """The served revision of a memory, or None. Prefers this store's own origin."""
+    def get(self, identifier: str | Memory) -> Memory | None:
+        """The served revision of a memory, or None when there is none (never raises for a
+        missing, deleted or forgotten one). Prefers this store's own origin."""
         with self.lock:
             self._refresh()
             key = self._key(identifier, missing_ok=True)
             return None if key is None else self.load(key)
 
-    def recall(self, query="", limit=10):
-        """Current memories matching `query`, leaving out those past `valid_until`."""
+    def recall(self, query: str = "", limit: int | None = 10) -> list[Memory]:
+        """Current memories matching `query`, leaving out those past `valid_until`.
+
+            store.recall("status updates")        # best matches first, at most 10
+            store.recall(limit=None)              # everything
+
+        The match is a plain keyword scan of title, body and tags; an empty query
+        matches every memory. Returns `[]` when nothing matches.
+        """
+        if query is None:
+            query = ""
+        _text("recall()", query, "the query")
+        limit = _limit(limit)
         with self.lock:
             self._refresh()
             when = datetime.now(timezone.utc)
             return [m for m in self.search(query, limit) if not _expired(m, when)]
 
-    def revise(self, identifier, body=None, *, by=None, **fields):
-        """Write a revision that supersedes every current revision (so it also resolves a branch)."""
+    def revise(
+        self, identifier: str | Memory, body: str | None = None, *, by=None, **fields
+    ) -> Memory:
+        """Write a revision that supersedes every current revision (so it also resolves a branch).
+
+            store.revise(m.identifier, "User prefers short answers.", by="agent:notes")
+            store.revise(m.identifier, tags=["preference", "style"])    # body unchanged
+
+        `fields` may set any standard field except `identifier`, `version`, `checksum`
+        and `body`. Returns the new revision. Raises `MemoryNotFound` (a KeyError)
+        when no current memory has that identifier.
+        """
+        if body is not None:
+            _text("revise()", body, "the new body")
+        for name in fields:
+            if name not in FIELDS or name in ("identifier", "version", "checksum"):
+                raise TypeError(f"revise() cannot set {name!r}")
         with self.lock:
             self._refresh()
-            key = self._key(identifier)
+            key = self._key(identifier, verb="revise")
             slot = self._slot(key)
             heads = _heads(slot)
             live = [h for h in heads if not _is_delete(h)]
             if slot["tomb"] is not None or not live:
-                raise KeyError(identifier)
+                raise self._missing(identifier, key, "revise")
             served = slot["served"]
             m = Memory.from_dict(served if served in live else live[0])
             if body is not None:
                 m.body = body
             for name, value in fields.items():
-                if name not in FIELDS or name in (
-                    "identifier",
-                    "version",
-                    "checksum",
-                    "body",
-                ):
-                    raise TypeError(f"revise() cannot set {name!r}")
                 setattr(m, name, value)
             self._supersede(m, heads)
             if by is not None:
@@ -437,15 +588,20 @@ class Store:
             )
             return m
 
-    def delete(self, identifier, *, by=None, reason=None):
-        """Write a delete revision. A later revision that supersedes it brings the memory back."""
+    def delete(self, identifier: str | Memory, *, by=None, reason: str | None = None) -> str:
+        """Write a delete revision. A later revision that supersedes it brings the memory back.
+
+        Returns the version of the delete revision. The memory stops being served, and
+        the delete travels in the change feed. To erase the content for good, use
+        `forget()`. Raises `MemoryNotFound` (a KeyError) when there is nothing to delete.
+        """
         with self.lock:
             self._refresh()
-            key = self._key(identifier)
+            key = self._key(identifier, verb="delete")
             slot = self._slot(key)
             heads = _heads(slot)
             if slot["tomb"] is not None or not any(not _is_delete(h) for h in heads):
-                raise KeyError(identifier)
+                raise self._missing(identifier, key, "delete")
             origin, ident = split_key(key)
             links, ancestors = _lineage_for(ident, heads)
             rec = {
@@ -464,13 +620,21 @@ class Store:
             self._commit({key: {"served": rec, "branches": [], "tomb": None, "dirty": True}})
             return rec["version"]
 
-    def forget(self, identifier, *, reason="user_request", by=None):
-        """Erase a memory's content everywhere in this store and leave a tombstone."""
+    def forget(self, identifier: str | Memory, *, reason: str = "user_request", by=None) -> dict:
+        """Erase a memory's content everywhere in this store and leave a tombstone.
+
+            store.forget(m.identifier, reason="user_request", by="user:jordan")
+
+        `reason` is one of `omp.store.FORGET_REASONS`. Returns the tombstone (a dict).
+        It cannot be undone: every later copy of the memory is rejected. Forgetting
+        twice returns the first tombstone. Raises `MemoryNotFound` (a KeyError) when
+        the store has never held the identifier.
+        """
         if reason not in FORGET_REASONS:
-            raise ValueError(f"reason must be one of {FORGET_REASONS}")
+            raise ValueError(f"reason must be one of {FORGET_REASONS}, not {reason!r}")
         with self.lock:
             self._refresh()
-            key = self._key(identifier)
+            key = self._key(identifier, verb="forget")
             slot = self._slot(key)
             if slot["tomb"] is not None:
                 return dict(slot["tomb"])
@@ -491,8 +655,11 @@ class Store:
             self._commit({key: {"served": None, "branches": [], "tomb": tomb, "dirty": True}})
             return dict(tomb)
 
-    def branches(self, identifier):
-        """The other concurrent current revisions of a memory, as Memory objects."""
+    def branches(self, identifier: str | Memory) -> list[Memory]:
+        """The other concurrent current revisions of a memory, as Memory objects.
+
+        `[]` when there is no branch (or no such memory). `revise()` resolves one.
+        """
         with self.lock:
             self._refresh()
             key = self._key(identifier, missing_ok=True)
@@ -501,7 +668,7 @@ class Store:
             branches = self.state["branches"].get(key, [])
             return [Memory.from_dict(b) for b in branches if not _is_delete(b)]
 
-    def withdraw(self, origin, identifier):
+    def withdraw(self, origin: str | None, identifier: str) -> bool:
         """Drop the local copy of a memory a server no longer shares (sync spec 9.3).
 
         Leaves no tombstone and no feed entry, so the withdrawal is not passed on.
@@ -532,8 +699,28 @@ class Store:
 
     # receiving: one code path for import and for sync
 
-    def apply(self, delta, source=None, dry_run=False):
-        """Apply an export file's content or a sync delta and return a Receipt."""
+    def apply(
+        self, delta: dict | list | Memory, source: str | None = None, dry_run: bool = False
+    ) -> Receipt:
+        """Apply an export file's content or a sync delta and return a Receipt.
+
+            receipt = store.apply([memory, other.to_dict()])
+            receipt = store.apply(export_dict, dry_run=True)     # nothing is stored
+
+        `delta` is `{manifest, memories, tombstones}`, or just a list of memories
+        (Memory objects or dicts), or one Memory. Bad items never raise: each gets a
+        `rejected` line. For a file path or another store use `import_from()`.
+        """
+        if isinstance(delta, Memory):
+            delta = [delta]
+        if not isinstance(delta, (dict, list)):
+            hint = ""
+            if isinstance(delta, (str, os.PathLike, Store)):
+                hint = "; use import_from() for a file path or another store"
+            raise TypeError(
+                "apply() needs an export or delta dict, a list of memories or a Memory, "
+                f"not {type(delta).__name__}{hint}"
+            )
         with self.lock:
             self._refresh()
             work, lines = {}, []
@@ -563,9 +750,11 @@ class Store:
         """Yield (kind, record, problem) for each item of a delta or export."""
         if isinstance(delta, list):
             delta = {"memories": delta}
-        manifest = delta.get("manifest") or {}
-        fallback = manifest.get("origin") or self.origin
+        manifest = delta.get("manifest")
+        fallback = (manifest.get("origin") if isinstance(manifest, dict) else None) or self.origin
         for raw in delta.get("memories") or []:
+            if isinstance(raw, Memory):
+                raw = raw.to_dict()
             if not isinstance(raw, dict):
                 yield "memory", {}, "invalid"
                 continue
@@ -702,8 +891,17 @@ class Store:
 
     # the change feed
 
-    def changes(self, since=None, limit=100, exclude_source=None):
-        """A delta in the sync wire shape: changes after `since`, or the current state."""
+    def changes(
+        self, since: str | None = None, limit: int = 100, exclude_source: str | None = None
+    ) -> dict:
+        """A delta in the sync wire shape: changes after `since`, or the current state.
+
+            delta = store.changes()                      # everything, as a first page
+            delta = store.changes(since=delta["cursor"]) # what changed after that
+
+        `delta["has_more"]` says whether to ask again with `delta["cursor"]`. A cursor
+        this feed did not issue raises `CursorExpired`: call again without `since`.
+        """
         with self.lock:
             self._refresh()
             self._stamp_unversioned()
@@ -745,7 +943,7 @@ class Store:
                 "has_more": has_more,
             }
 
-    def wait(self, cursor, timeout):
+    def wait(self, cursor: str, timeout: float | None) -> bool:
         """Block until the head moves past `cursor` or `timeout` seconds pass. True if it moved."""
         with self.lock:
             seq = self._cursor_seq(cursor)
@@ -779,17 +977,22 @@ class Store:
 
     def _cursor_seq(self, cursor):
         st = self.state
+        problem = (
+            f"cursor {cursor!r} was not issued by this store's current change feed; "
+            "use a cursor from store.head or from changes()['cursor'], or pull again without one"
+        )
         if not isinstance(cursor, str):
-            raise CursorExpired(cursor)
+            raise CursorExpired(problem)
         feed_id, _, seq = cursor.rpartition("/")
         if feed_id != st["feed_id"] or not seq.isdigit() or int(seq) > st["seq"]:
-            raise CursorExpired(cursor)
+            raise CursorExpired(problem)
         return int(seq)
 
     # export and import
 
-    def export(self):
-        """A snapshot export as a dict: `{manifest, memories}`."""
+    def export(self) -> dict:
+        """A snapshot export as a dict: `{manifest, memories}`. Tombstones of forgotten
+        memories are included; memories marked `no_export` are not."""
         with self.lock:
             self._refresh()
             st = self.state
@@ -820,27 +1023,70 @@ class Store:
             }
             return {"manifest": manifest, "memories": memories}
 
-    def export_to(self, path):
-        """Write a snapshot export file and return its manifest."""
+    def export_to(self, path: str | os.PathLike) -> dict:
+        """Write a snapshot export file (JSON) and return its manifest:
+        `store.export_to("backup.omp.json")`."""
         data = self.export()
         Path(path).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", "utf-8")
         return data["manifest"]
 
-    def import_from(self, source, dry_run=False):
-        """Import an export file (a path), its parsed content, or another Store."""
+    def import_from(
+        self, source: str | os.PathLike | dict | list | Store, dry_run: bool = False
+    ) -> Receipt:
+        """Import an export file (a path), its parsed content, or another Store.
+
+            receipt = store.import_from("backup.omp.json")
+            receipt = store.import_from(other_store, dry_run=True)   # nothing is stored
+
+        Returns a Receipt with one line per memory; importing the same thing twice
+        gives `unchanged` lines. Raises ValueError when a file is not an export.
+        """
         if isinstance(source, Store):
             data = source.export()
         elif isinstance(source, (dict, list)):
             data = source
+        elif isinstance(source, (str, os.PathLike)):
+            data = self._read_export(Path(source))
         else:
-            data = json.loads(Path(source).read_text(encoding="utf-8"))
-        origin = data.get("manifest", {}).get("origin") if isinstance(data, dict) else None
+            raise TypeError(
+                "import_from() needs a path to an export file, an export dict, a list of "
+                f"memories or another Store, not {type(source).__name__}"
+            )
+        manifest = data.get("manifest") if isinstance(data, dict) else None
+        origin = manifest.get("origin") if isinstance(manifest, dict) else None
         return self.apply(data, source=origin, dry_run=dry_run)
+
+    @staticmethod
+    def _read_export(path):
+        if path.is_dir():
+            raise IsADirectoryError(
+                f"{path} is a folder, not an export file; to import a folder of memories "
+                "pass the store itself: import_from(omp.open(path))"
+            )
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError as e:
+            raise ValueError(
+                f"{path} is not an export file (it is not JSON: {e}); "
+                "a single memory file is read with omp.load(path)"
+            ) from e
+        if not isinstance(data, (dict, list)):
+            raise ValueError(f"{path} is not an export file: it holds a JSON {type(data).__name__}")
+        if isinstance(data, dict) and "memories" not in data and "tombstones" not in data:
+            if "body" in data or "identifier" in data:
+                raise ValueError(
+                    f"{path} holds one memory, not an export; "
+                    "use store.apply(omp.load(path)) to bring it in"
+                )
+        return data
 
     # agent tools
 
-    def tools(self, format="mcp"):
-        """Tool definitions for `remember` and `recall`: MCP shape, or "openai" / "anthropic"."""
+    def tools(self, format: str = "mcp") -> list[dict]:
+        """Tool definitions for `remember` and `recall`: MCP shape, or "openai" / "anthropic".
+
+        Hand them to a model, then run each tool call it makes with `store.call()`.
+        """
         defs = [
             {
                 "name": "remember",
@@ -903,12 +1149,30 @@ class Store:
                 }
                 for d in defs
             ]
-        raise ValueError("format must be 'mcp', 'openai' or 'anthropic'")
+        raise ValueError(f"format must be 'mcp', 'openai' or 'anthropic', not {format!r}")
 
-    def call(self, name, args, by="agent"):
-        """Run one tool call and return JSON-ready runtime-form data. `scope` is ignored."""
+    def call(self, name: str, args: dict | None, by: str | dict | None = "agent") -> dict | list:
+        """Run one tool call and return JSON-ready runtime-form data. `scope` is ignored.
+
+            store.call("remember", {"body": "Status updates are due Fridays."})   # a dict
+            store.call("recall", {"query": "status updates"})                     # a list
+
+        `name` and `args` are what the model sent. Raises ValueError for an unknown
+        tool or bad arguments, and `MemoryNotFound` when `remember` names an
+        `identifier` that no current memory has.
+        """
+        if args is not None and not isinstance(args, dict):
+            raise TypeError(
+                f"call() needs the tool's arguments as a dict, not {type(args).__name__}; "
+                "parse the model's JSON arguments first"
+            )
         args = dict(args or {})
         if name == "remember":
+            if not isinstance(args.get("body"), str):
+                raise ValueError("the remember tool needs a 'body' argument (a string)")
+            tags = args.get("tags")
+            if isinstance(tags, str):
+                raise ValueError("the remember tool's 'tags' argument must be a list of strings")
             fields = {k: args[k] for k in ("title", "tags") if args.get(k) is not None}
             if args.get("identifier"):
                 m = self.revise(args["identifier"], args["body"], by=by, **fields)
@@ -916,9 +1180,19 @@ class Store:
                 m = self.remember(args["body"], by=by, **fields)
             return self._runtime(m)
         if name == "recall":
-            found = self.recall(args.get("query", ""), int(args.get("limit") or 10))
+            limit = args.get("limit") or 10
+            try:
+                limit = int(limit)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"the recall tool's 'limit' argument must be an integer, not {limit!r}"
+                ) from None
+            query = args.get("query")
+            if query is not None and not isinstance(query, str):
+                raise ValueError("the recall tool's 'query' argument must be a string")
+            found = self.recall(query or "", limit)
             return [self._runtime(m) for m in found]
-        raise ValueError(f"unknown tool {name!r}")
+        raise ValueError(f"unknown tool {name!r}; the tools are 'remember' and 'recall'")
 
     def _runtime(self, m):
         out = m.to_runtime()
@@ -968,7 +1242,29 @@ class Store:
             return True
         return self.load(key) is not None
 
-    def _key(self, identifier, missing_ok=False):
+    def _missing(self, identifier, key=None, verb="find"):
+        """The MemoryNotFound for an identifier that names no current memory, saying why."""
+        if isinstance(identifier, Memory):
+            identifier = identifier.identifier
+        why = None
+        if key is not None and key in self.state["tombstones"]:
+            why = f"memory {identifier!r} was forgotten, so there is nothing to {verb}"
+        elif key is not None:
+            why = f"memory {identifier!r} was deleted, so there is nothing to {verb}"
+            if verb == "revise":
+                why += "; remember() it again under a new identifier"
+        return MemoryNotFound(identifier, why)
+
+    def _key(self, identifier, missing_ok=False, verb="find"):
+        if isinstance(identifier, Memory):
+            if identifier.origin and self._known(identifier.key):
+                return identifier.key
+            identifier = identifier.identifier
+        elif identifier is not None and not isinstance(identifier, (str, int)):
+            raise TypeError(
+                "an identifier must be a string (or the Memory itself), "
+                f"not {type(identifier).__name__}"
+            )
         own = make_key(self.origin, identifier)
         if self._known(own):
             return own
@@ -980,7 +1276,7 @@ class Store:
                 return key
         if missing_ok:
             return None
-        raise KeyError(identifier)
+        raise self._missing(identifier, verb=verb)
 
     def _commit(self, slots, source=None):
         if not slots:
@@ -1027,10 +1323,18 @@ class Store:
 
 
 class MemoryStore(Store):
-    """A store that keeps everything in memory."""
+    """A store that keeps everything in memory: `store = omp.MemoryStore()`.
 
-    def __init__(self):
+    Nothing is written to disk; use `export_to()` to keep a copy, or `omp.open(path)`
+    for a store that lives in a folder.
+    """
+
+    def __init__(self) -> None:
         self._memories = {}
+
+    def __repr__(self) -> str:
+        n = len(self.__dict__.get("_memories", ()))
+        return f"{type(self).__name__}({n} {'memory' if n == 1 else 'memories'})"
 
     def save(self, memory):
         self._memories[memory.key] = memory.copy()

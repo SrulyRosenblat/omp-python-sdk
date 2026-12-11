@@ -2,6 +2,8 @@ import copy
 import hashlib
 import json
 
+import pytest
+
 import omp
 from omp.memory import body_checksum, checksum
 
@@ -186,3 +188,73 @@ def test_load_files(tmp_path):
     assert omp.check(bare) == []
     side = omp.load(tmp_path / "side.txt")
     assert side.identifier == "s1" and side.tags == ["x"] and side.media_type == "text/plain"
+
+
+# mistakes a new user makes: each one says what was wrong
+
+
+def test_constructor_rejects_wrong_types_with_a_hint():
+    with pytest.raises(TypeError, match=r"tags must be a list.*tags=\['preference'\]"):
+        omp.Memory("x", tags="preference")
+    with pytest.raises(TypeError, match="body must be a string, not int"):
+        omp.Memory(123)
+    with pytest.raises(TypeError, match="body_encoding"):
+        omp.Memory(b"raw")
+    with pytest.raises(TypeError, match="extra must be a dict"):
+        omp.Memory("x", extra=["a"])
+    assert omp.Memory("x", tags=("a", "b")).tags == ["a", "b"]
+
+
+def test_from_dict_and_loads_reject_non_text():
+    with pytest.raises(TypeError, match="needs a dict, not str.*omp.loads"):
+        omp.Memory.from_dict('{"body": "x"}')
+    with pytest.raises(TypeError, match="needs a dict, not NoneType"):
+        omp.Memory.from_dict(None)
+    with pytest.raises(TypeError, match="needs a string, not NoneType"):
+        omp.loads(None)
+    with pytest.raises(TypeError, match="from_dict"):
+        omp.loads({"body": "x"})
+    assert omp.loads(b'{"identifier": "a", "body": "hi"}').body == "hi"
+
+
+def test_loads_says_what_is_wrong_with_the_text():
+    with pytest.raises(ValueError, match="empty"):
+        omp.loads("  \n")
+    with pytest.raises(ValueError, match="not valid JSON"):
+        omp.loads("{oops")
+    with pytest.raises(ValueError, match="is an export.*import_from"):
+        omp.loads(json.dumps({"manifest": {}, "memories": []}))
+    with pytest.raises(ValueError, match="not closed"):
+        omp.loads("---\ntags: [a, b\n---\n\nbody")
+
+
+def test_load_names_the_file_and_the_way_out(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        omp.load(tmp_path / "nope.md")
+    with pytest.raises(IsADirectoryError, match="omp.open"):
+        omp.load(tmp_path)
+    with pytest.raises(TypeError, match="file path"):
+        omp.load(None)
+    (tmp_path / "list.json").write_text("[1, 2]")
+    with pytest.raises(ValueError, match="list.json holds a JSON list"):
+        omp.load(tmp_path / "list.json")
+    (tmp_path / "bad.json").write_text("{oops")
+    with pytest.raises(ValueError, match="bad.json is not valid JSON"):
+        omp.load(tmp_path / "bad.json")
+    (tmp_path / "bin.dat").write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(ValueError, match="bin.dat is not UTF-8"):
+        omp.load(tmp_path / "bin.dat")
+    (tmp_path / "export.json").write_text(json.dumps({"manifest": {}, "memories": []}))
+    with pytest.raises(ValueError, match="export.json is an export"):
+        omp.load(tmp_path / "export.json")
+    (tmp_path / "broken.md").write_text("---\ntags: [a\n---\n\nbody")
+    with pytest.raises(ValueError, match="broken.md"):
+        omp.load(tmp_path / "broken.md")
+
+
+def test_body_checksum_takes_a_memory_or_a_dict():
+    m = omp.Memory("hello")
+    assert body_checksum(m) == body_checksum(m.to_dict()) == m.compute_body_checksum()
+    assert omp.memory.body_bytes(m) == b"hello"
+    with pytest.raises(ValueError, match="string"):
+        omp.memory.parse_time(5)

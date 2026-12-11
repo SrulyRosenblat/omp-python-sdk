@@ -8,6 +8,8 @@ Only tools: `initialize`, `ping`, `tools/list` and `tools/call`. The HTTP side i
 no sessions, no server-to-client stream, a JSON answer to every request.
 """
 
+from __future__ import annotations
+
 import json
 import sys
 import threading
@@ -15,8 +17,8 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
 from . import __version__, oauth
-from .server import MAX_BODY, WELL_KNOWN, _Fail, _HTTPServer, _HTTPServer6
-from .server import _token_scopes, _verifier
+from .server import MAX_BODY, REQUEST_TIMEOUT, WELL_KNOWN, _Fail
+from .server import _bind, _check_store, _read_exactly, _token_scopes, _verifier
 
 # newest first; the same list as the official `mcp` package's SUPPORTED_PROTOCOL_VERSIONS
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -62,19 +64,24 @@ class Handler:
     `initialize`, else `agent:mcp-client`.
     """
 
-    def __init__(self, store, by=None, name="omp-memory"):
+    def __init__(self, store, by: str | None = None, name: str = "omp-memory"):
+        _check_store(store, ("tools", "call"), "an MCP server")
         self.store = store
         self.by = by
         self.name = name
         self.client_name = None
 
+    def __repr__(self):
+        return f"Handler({self.store!r}, by={self.contributor!r}, name={self.name!r})"
+
     @property
-    def contributor(self):
+    def contributor(self) -> str:
+        """Who writes are made by: `by`, else `agent:<client name>`, else `agent:mcp-client`."""
         if self.by:
             return self.by
         return f"agent:{self.client_name}" if self.client_name else HTTP_CONTRIBUTOR
 
-    def handle_text(self, text):
+    def handle_text(self, text: str) -> dict | None:
         """The reply to one serialized message, or None when there is none to send."""
         try:
             message = json.loads(text)
@@ -82,7 +89,7 @@ class Handler:
             return _error(None, PARSE_ERROR, "the message is not JSON")
         return self.handle(message)
 
-    def handle(self, message):
+    def handle(self, message) -> dict | None:
         """The reply (a dict) to one message, or None for a notification or a response."""
         if isinstance(message, list):
             return _error(None, INVALID_REQUEST, "batches are not supported")
@@ -139,8 +146,11 @@ class Handler:
     def _call(self, params):
         name, args = params.get("name"), params.get("arguments")
         tools = {t["name"]: t for t in self.store.tools(format="mcp")}
+        if not isinstance(name, str):
+            raise _RPCError(INVALID_PARAMS, "params.name must be the name of a tool")
         if name not in tools:
-            raise _RPCError(INVALID_PARAMS, f"unknown tool: {name}")
+            known = ", ".join(sorted(tools))
+            raise _RPCError(INVALID_PARAMS, f"unknown tool: {name} (this server has {known})")
         if args is None:
             args = {}
         if not isinstance(args, dict):
@@ -170,8 +180,14 @@ def _tool_error(message):
 # stdio
 
 
-def serve_stdio(store, by=None, name="omp-memory", stdin=None, stdout=None):
-    """Answer one JSON-RPC message per line on stdin, on stdout, until stdin closes."""
+def serve_stdio(
+    store, by: str | None = None, name: str = "omp-memory", stdin=None, stdout=None
+) -> None:
+    """Answer one JSON-RPC message per line on stdin, on stdout, until stdin closes.
+
+    `stdin` and `stdout` are binary streams and default to the process's own. While it
+    runs, `print()` goes to stderr so that nothing but messages reaches stdout.
+    """
     stdin = stdin or sys.stdin.buffer
     stdout = stdout or sys.stdout.buffer
     handler = Handler(store, by=by, name=name)
@@ -196,17 +212,30 @@ def serve_stdio(store, by=None, name="omp-memory", stdin=None, stdout=None):
 
 
 class MCPServer:
-    """The MCP endpoint `/mcp` over HTTP on a background thread. Use `omp.serve_mcp()`."""
+    """The MCP endpoint `/mcp` over HTTP on a background thread. Use `omp.serve_mcp()`.
+
+    `url` is the endpoint (it ends in `/mcp`: give that to MCP clients), `port` its port
+    and `public_url` the address clients are told. The port is bound on construction;
+    `start()` begins answering on a background thread, `serve_forever()` in this one,
+    and `close()` stops, or use it as a context manager.
+    """
 
     def __init__(
-        self, store, host="127.0.0.1", port=0, auth=None, public_url=None, by=None, name=None
+        self,
+        store,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        auth=None,
+        public_url: str | None = None,
+        by: str | None = None,
+        name: str | None = None,
     ):
+        self.handler = Handler(store, by=by or HTTP_CONTRIBUTOR, name=name or "omp-memory")
         self._verify = _verifier(auth, host)
         self.authorization_servers = list(getattr(auth, "authorization_servers", None) or [])
-        self.handler = Handler(store, by=by or HTTP_CONTRIBUTOR, name=name or "omp-memory")
         self.store = store
-        cls = _HTTPServer6 if ":" in host else _HTTPServer
-        self._httpd = cls((host, port), _HTTPHandler)
+        self.request_timeout = REQUEST_TIMEOUT
+        self._httpd = _bind(host, port, _HTTPHandler)
         self._httpd.app = self
         self.port = self._httpd.server_address[1]
         self.url = f"http://{f'[{host}]' if ':' in host else host}:{self.port}/mcp"
@@ -221,15 +250,24 @@ class MCPServer:
         """Where the protected resource metadata (RFC 9728) for the endpoint is served."""
         return oauth._well_known(self.public_url, "oauth-protected-resource")
 
-    def start(self):
-        self._thread = threading.Thread(
-            target=self._httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True
-        )
-        self._thread.start()
+    def start(self) -> MCPServer:
+        """Begin answering on a background thread; returns the server. A second call does
+        nothing, and a closed server cannot be started again."""
+        if self._closed:
+            raise RuntimeError(f"{self!r} is closed; call omp.serve_mcp() for a new one")
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True
+            )
+            self._thread.start()
         return self
 
-    def serve_forever(self):
-        """Serve in this thread until interrupted, then close."""
+    def serve_forever(self) -> None:
+        """Serve in this thread until interrupted (Ctrl-C), then close."""
+        if self._closed:
+            raise RuntimeError(f"{self!r} is closed; call omp.serve_mcp() for a new one")
+        if self._thread is not None:
+            raise RuntimeError(f"{self!r} is already serving on a background thread")
         try:
             self._httpd.serve_forever(poll_interval=0.1)
         except KeyboardInterrupt:
@@ -237,7 +275,8 @@ class MCPServer:
         finally:
             self.close()
 
-    def close(self):
+    def close(self) -> None:
+        """Stop answering and free the port. A second call does nothing."""
         if self._closed:
             return
         self._closed = True
@@ -246,14 +285,14 @@ class MCPServer:
             self._thread.join()
         self._httpd.server_close()
 
-    def __enter__(self):
+    def __enter__(self) -> MCPServer:
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, *exc) -> None:
         self.close()
 
     def __repr__(self):
-        return f"MCPServer({self.url!r})"
+        return f"MCPServer({self.url!r}{', closed' if self._closed else ''})"
 
     def _origin_ok(self, origin):
         if origin is None:
@@ -297,6 +336,10 @@ class _HTTPHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def setup(self):
+        self.timeout = self.server.app.request_timeout  # a stalled client frees its thread
+        super().setup()
+
     def do_GET(self):
         self._handle("GET")
 
@@ -331,7 +374,7 @@ class _HTTPHandler(BaseHTTPRequestHandler):
         if length > MAX_BODY:
             self.close_connection = True
             raise _Fail(413, "too_large", f"the request is larger than {MAX_BODY} bytes")
-        return self.rfile.read(length) if length > 0 else b""
+        return _read_exactly(self, length)
 
     def _handle(self, method):
         app = self.server.app
@@ -370,23 +413,26 @@ class _HTTPHandler(BaseHTTPRequestHandler):
             return self._send(400 if bad else 200, reply)
         except _Fail as e:
             code = INTERNAL_ERROR if e.status >= 500 else INVALID_REQUEST
-            self._send(e.status, _error(None, code, e.message), e.headers)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+            try:
+                self._send(e.status, _error(None, code, e.message), e.headers)
+            except OSError:
+                self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True  # the client went away or stalled: no one to answer
         except Exception as e:  # a bug here must not kill the connection without an answer
             self._send(500, _error(None, INTERNAL_ERROR, f"{type(e).__name__}: {e}"))
 
 
 def serve_mcp(
     store,
-    port=None,
-    host="127.0.0.1",
+    port: int | None = None,
+    host: str = "127.0.0.1",
     auth=None,
-    public_url=None,
-    by=None,
-    block=False,
-    name="omp-memory",
-):
+    public_url: str | None = None,
+    by: str | None = None,
+    block: bool = False,
+    name: str = "omp-memory",
+) -> MCPServer | None:
     """Serve `store`'s tools to MCP clients.
 
     `port=None` speaks over stdin and stdout and returns when stdin closes. An integer
@@ -395,6 +441,11 @@ def serve_mcp(
     interrupted. `auth` (HTTP only) is None (loopback only), a dict of token -> scopes or a
     verifier, as for `omp.serve()`; `public_url` is the endpoint's address as clients see it.
     `by` names the contributor of every write.
+
+    Give MCP clients `server.url` (it ends in `/mcp`); stop the server with
+    `server.close()` or a `with` block. Raises ValueError for `auth` on stdio or a
+    non-loopback `host` without `auth`, TypeError for something that is not a store, and
+    OSError when the port cannot be bound.
     """
     if port is None:
         if auth is not None:

@@ -18,6 +18,7 @@ _NAMES = {
     "Receipt": "store",
     "ReceiptLine": "store",
     "CursorExpired": "store",
+    "MemoryNotFound": "store",
     "FolderStore": "folder",
     "open": "folder",
     "connect": "remote",
@@ -40,3 +41,8 @@ def __getattr__(name):
     if name in _MODULES:
         return import_module("." + name, __name__)
     raise AttributeError(f"module 'omp' has no attribute {name!r}")
+
+
+def __dir__():
+    # so that dir(omp) and tab completion show the lazily loaded names
+    return sorted({*globals(), *_NAMES, *_MODULES})

@@ -1,3 +1,5 @@
+import pytest
+
 from omp import frontmatter
 
 APPENDIX_A = """---
@@ -80,3 +82,36 @@ def test_round_trip_through_writer():
 
 def test_no_front_matter():
     assert frontmatter.split("just text\n") == (None, "just text\n")
+
+
+def test_unclosed_flow_value_is_a_value_error():
+    for text in ("a: [1, 2", "a: {b: 1", 'a: ["x]', "a: [{b: 1]"):
+        with pytest.raises(ValueError):
+            frontmatter.parse(text)
+    with pytest.raises(ValueError, match="not closed"):
+        frontmatter.parse("tags: [a, b")
+
+
+def test_mismatched_flow_brackets_raise_instead_of_hanging():
+    # these used to loop forever
+    for text in ("a: [}", "a: [1 2}", "a: {b: [1}]}"):
+        with pytest.raises(ValueError, match="flow list"):
+            frontmatter.parse(text)
+    assert frontmatter.parse("a: [1, 2,]\nb: [ ]\nc: [x: 1, http://x.y/z]") == {
+        "a": [1, 2],
+        "b": [],
+        "c": ["x: 1", "http://x.y/z"],
+    }
+
+
+def test_wrong_argument_types_are_named():
+    with pytest.raises(TypeError, match="parse.. needs a string, not NoneType"):
+        frontmatter.parse(None)
+    with pytest.raises(TypeError, match="decode"):
+        frontmatter.split(b"---\na: 1\n---\n")
+    with pytest.raises(TypeError, match="dump.. needs a dict"):
+        frontmatter.dump(["a"])
+    with pytest.raises(TypeError, match="join.. needs a dict"):
+        frontmatter.join(None, "body")
+    with pytest.raises(TypeError, match="cannot write a set"):
+        frontmatter.dump({"a": {1, 2}})

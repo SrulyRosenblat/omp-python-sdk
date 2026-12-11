@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import http.server
 import ipaddress
 import json
@@ -53,9 +54,10 @@ class OAuthError(Exception):
     """Any OAuth failure: discovery, a refused URL, a token request, a sign-in.
 
     `error` is the OAuth error code when the server sent one, `url` the URL involved.
+    A `RemoteStore` lets it through unchanged when its auth object cannot get a token.
     """
 
-    def __init__(self, message, *, error=None, url=None):
+    def __init__(self, message: str, *, error: str | None = None, url: str | None = None):
         super().__init__(message)
         self.error = error
         self.url = url
@@ -124,8 +126,14 @@ def _http(method, url, *, what, form=None, json_body=None, basic=None):
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         status, body = _send(request)
-    except (urllib.error.URLError, OSError) as e:
-        raise OAuthError(f"{what} request to {url} failed: {e}", url=url) from e
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        reason = getattr(e, "reason", e)
+        detail = str(reason) or type(reason).__name__
+        if isinstance(reason, ConnectionRefusedError):
+            detail += "; nothing is listening there, check the address and that it is running"
+        elif isinstance(reason, TimeoutError):
+            detail = f"no answer within {_TIMEOUT} seconds"
+        raise OAuthError(f"{what} request to {url} failed: {detail}", url=url) from e
     try:
         doc = json.loads(body) if body else {}
     except ValueError:
@@ -215,7 +223,12 @@ def _protected_resource_metadata(resource, www_authenticate=None):
                 f"protected resource metadata at {url} names no authorization_servers", url=url
             )
         return doc
-    raise OAuthError(f"no protected resource metadata found for {resource}: {last}", url=resource)
+    raise OAuthError(
+        f"no protected resource metadata found for {resource}: {last}. The store does not say "
+        "which authorization server protects it: pass issuer= (or token_url= to "
+        "client_credentials()), or token= to omp.connect() if it takes fixed tokens",
+        url=resource,
+    )
 
 
 def _server_metadata(issuer):
@@ -281,7 +294,18 @@ def _fresh(expires_at):
 class ClientCredentials:
     """Tokens for a service, from the OAuth client credentials grant. Use `client_credentials()`."""
 
-    def __init__(self, client_id, client_secret, *, token_url=None, issuer=None, scope=None):
+    def __init__(
+        self,
+        client_id: str,
+        client_secret: str,
+        *,
+        token_url: str | None = None,
+        issuer: str | None = None,
+        scope: str | None = None,
+    ):
+        for name, value in (("client_id", client_id), ("client_secret", client_secret)):
+            if not isinstance(value, str) or not value:
+                raise TypeError(f"{name} must be a non-empty string")
         if token_url:
             _check_url(token_url, "token endpoint")
         if issuer:
@@ -296,7 +320,13 @@ class ClientCredentials:
         self._metadata = {}  # resource -> authorization server metadata
         self._hints = {}  # resource -> last WWW-Authenticate header
 
-    def token(self, resource):
+    def __repr__(self):
+        where = self.token_url or self.issuer or "discovered from the store"
+        return f"ClientCredentials({self.client_id!r}, scope={self.scope!r}, server={where!r})"
+
+    def token(self, resource: str) -> str:
+        """An access token for the store at `resource`, fetched when none is cached or the
+        cached one is about to expire. Raises `OAuthError`."""
         resource = _norm(resource)
         with self._lock:
             cached = self._tokens.get(resource)
@@ -312,7 +342,9 @@ class ClientCredentials:
             self._tokens[resource] = (doc["access_token"], _expiry(doc))
             return doc["access_token"]
 
-    def rejected(self, resource, www_authenticate=None):
+    def rejected(self, resource: str, www_authenticate: str | None = None) -> None:
+        """Told that `resource` answered 401: drop its token so the next `token()` fetches
+        a new one, and take the discovery hint from the 401's `WWW-Authenticate`."""
         resource = _norm(resource)
         with self._lock:
             self._tokens.pop(resource, None)
@@ -336,11 +368,19 @@ class ClientCredentials:
 
 
 def client_credentials(
-    client_id, client_secret, *, token_url=None, issuer=None, scope="omp:read omp:write"
-):
+    client_id: str,
+    client_secret: str,
+    *,
+    token_url: str | None = None,
+    issuer: str | None = None,
+    scope: str | None = "omp:read omp:write",
+) -> ClientCredentials:
     """Auth for a service: tokens from the client credentials grant, cached until near expiry.
 
-    Without `token_url` or `issuer`, the authorization server is discovered from the store.
+    Pass the result as `omp.connect(url, auth=...)`. Without `token_url` or `issuer`, the
+    authorization server is discovered from the store. `scope` is space-separated.
+    Nothing is requested until the first call to the store; a failure then is an
+    `OAuthError`. Every URL must be https, or plain http to a loopback host.
     """
     return ClientCredentials(
         client_id, client_secret, token_url=token_url, issuer=issuer, scope=scope
@@ -426,7 +466,21 @@ class _Callback(http.server.BaseHTTPRequestHandler):
 class Login:
     """Tokens for a person, from a browser sign-in. Use `login()`."""
 
-    def __init__(self, client_id, *, scope, issuer, open_browser, cache, timeout, client_name):
+    def __init__(
+        self,
+        client_id: str | None,
+        *,
+        scope: str,
+        issuer: str | None,
+        open_browser,
+        cache: str | None,
+        timeout: float,
+        client_name: str,
+    ):
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
+            raise ValueError(f"timeout must be a positive number of seconds, not {timeout!r}")
+        if not callable(open_browser):
+            raise TypeError("open_browser must be a callable taking the sign-in URL")
         if issuer:
             _check_url(issuer, "authorization server")
         self.client_id = client_id
@@ -440,7 +494,17 @@ class Login:
         self._metadata = {}
         self._hints = {}
 
-    def token(self, resource):
+    def __repr__(self):
+        where = self.issuer or "discovered from the store"
+        return (
+            f"Login({self.client_id!r}, scope={self.scope!r}, server={where!r}, "
+            f"cache={self._cache.path!r})"
+        )
+
+    def token(self, resource: str) -> str:
+        """An access token for the store at `resource`: the cached one, else a refreshed
+        one, else a browser sign-in that blocks for up to `timeout` seconds. Raises
+        `OAuthError`."""
         resource = _norm(resource)
         with self._lock:
             entry = self._cache.get(resource)
@@ -453,7 +517,9 @@ class Login:
                     entry.pop("refresh_token", None)
             return self._sign_in(resource, entry)
 
-    def rejected(self, resource, www_authenticate=None):
+    def rejected(self, resource: str, www_authenticate: str | None = None) -> None:
+        """Told that `resource` answered 401: drop its access token (the refresh token is
+        kept), and take the discovery hint from the 401's `WWW-Authenticate`."""
         resource = _norm(resource)
         with self._lock:
             entry = self._cache.get(resource)
@@ -632,20 +698,24 @@ class Login:
 
 
 def login(
-    client_id=None,
+    client_id: str | None = None,
     *,
-    scope="omp:read omp:write",
-    issuer=None,
+    scope: str = "omp:read omp:write",
+    issuer: str | None = None,
     open_browser=webbrowser.open,
-    cache="~/.omp/tokens.json",
-    timeout=300,
-    client_name="omp-sdk",
-):
+    cache: str | None = "~/.omp/tokens.json",
+    timeout: float = 300,
+    client_name: str = "omp-sdk",
+) -> Login:
     """Auth for a person: sign in once in the browser (PKCE), then refresh quietly.
 
-    Nothing happens until the first `token(resource)`. Without `client_id` the SDK
-    registers itself (RFC 7591). Tokens are cached per store in `cache` (mode 0600);
-    `cache=None` keeps them in memory only.
+    Pass the result as `omp.connect(url, auth=...)`. Nothing happens until the first
+    `token(resource)`, which the first call to the store makes. Without `client_id` the
+    SDK registers itself (RFC 7591). Tokens are cached per store in `cache` (mode 0600);
+    `cache=None` keeps them in memory only. `open_browser` is called with the sign-in
+    URL (returning False prints the URL to stderr instead), and `timeout` is the seconds
+    to wait for the person to finish. Without `issuer` the authorization server is
+    discovered from the store. A failure is an `OAuthError`.
     """
     return Login(
         client_id,
@@ -661,8 +731,22 @@ def login(
 # --- Server side ---------------------------------------------------------------------------
 
 
-def static_tokens(mapping):
-    """A verifier for a fixed dict of token -> scopes, compared in constant time."""
+def static_tokens(mapping: dict):
+    """A verifier for a fixed dict of token -> list of scopes, compared in constant time.
+
+    `{"secret": ["omp:read", "omp:write"]}`. The result is called with a token and
+    returns its scopes, or None for a token it does not know.
+    """
+    if not isinstance(mapping, dict):
+        raise TypeError("static tokens must be a dict of token -> list of scopes")
+    for token, scopes in mapping.items():
+        if not isinstance(token, str) or not token:
+            raise TypeError("every static token must be a non-empty string")
+        if isinstance(scopes, (str, bytes)) or not all(isinstance(s, str) for s in scopes):
+            raise TypeError(
+                "the scopes of a static token must be a list of strings such as "
+                f'["omp:read", "omp:write"], not {scopes!r}'
+            )
     entries = [(token.encode(), list(scopes)) for token, scopes in mapping.items()]
 
     def verify(token):
@@ -693,7 +777,15 @@ class Introspection:
 
     _MAX_CACHE = 10000
 
-    def __init__(self, url, client_id, client_secret, *, authorization_servers, cache_seconds):
+    def __init__(
+        self,
+        url: str,
+        client_id: str,
+        client_secret: str,
+        *,
+        authorization_servers,
+        cache_seconds: float,
+    ):
         _check_url(url, "introspection endpoint")
         self.url = url
         self.client_id = client_id
@@ -704,7 +796,12 @@ class Introspection:
         self._cache = {}  # sha256 of token -> (scopes or None, valid until)
         self._lock = threading.Lock()
 
-    def __call__(self, token):
+    def __repr__(self):
+        return f"Introspection({self.url!r}, client_id={self.client_id!r})"
+
+    def __call__(self, token: str) -> list[str] | None:
+        """The scopes of `token`, or None when the authorization server says it is not
+        active. Raises `OAuthError` when the server cannot be asked."""
         key = hashlib.sha256(token.encode()).hexdigest()
         now = _now()
         with self._lock:
@@ -740,10 +837,18 @@ class Introspection:
         return None if scopes is None else list(scopes)
 
 
-def introspection(url, client_id, client_secret, *, authorization_servers=None, cache_seconds=60):
+def introspection(
+    url: str,
+    client_id: str,
+    client_secret: str,
+    *,
+    authorization_servers: list[str] | None = None,
+    cache_seconds: float = 60,
+) -> Introspection:
     """A verifier that asks the authorization server about each token (RFC 7662).
 
-    Results are cached for `cache_seconds`, never past the token's `exp`. Pass
+    For `omp.serve(store, auth=...)`. `url` is the introspection endpoint and
+    `client_id`, `client_secret` what this store authenticates to it with. Results are cached for `cache_seconds`, never past the token's `exp`. Pass
     `authorization_servers` so the store can advertise them (RFC 9728).
     """
     return Introspection(
@@ -783,7 +888,15 @@ class JWTVerifier:
         self._fetched_at = None
         self._lock = threading.Lock()
 
-    def __call__(self, token):
+    def __repr__(self):
+        return (
+            f"JWTVerifier({self.issuer!r}, audience={self.audience!r}, "
+            f"algorithms={self.algorithms!r})"
+        )
+
+    def __call__(self, token: str) -> list[str] | None:
+        """The scopes of `token`, or None when it is not a valid token of this issuer.
+        Raises `OAuthError` when the issuer's keys cannot be fetched."""
         try:
             return self._verify(token)
         except OAuthError:
@@ -895,10 +1008,16 @@ def _load_crypto():
     return {"verify": verify, "algorithms": algorithms}
 
 
-def jwt(issuer, *, audience=None, jwks_url=None, algorithms=("RS256", "ES256")):
+def jwt(
+    issuer: str,
+    *,
+    audience: str | None = None,
+    jwks_url: str | None = None,
+    algorithms: tuple[str, ...] = ("RS256", "ES256"),
+) -> JWTVerifier:
     """A verifier for JWT access tokens signed by `issuer`. Needs `cryptography`.
 
-    Keys come from `jwks_url`, or from the issuer's metadata. Checks the signature,
+    For `omp.serve(store, auth=...)`. Raises ImportError without `cryptography`. Keys come from `jwks_url`, or from the issuer's metadata. Checks the signature,
     `iss`, `exp`, `nbf` and, when given, `aud`. Scopes come from `scope` or `scp`.
     """
     return JWTVerifier(
@@ -910,7 +1029,7 @@ def jwt(issuer, *, audience=None, jwks_url=None, algorithms=("RS256", "ES256")):
     )
 
 
-def resource_metadata(resource, authorization_servers, scopes=SCOPES):
+def resource_metadata(resource: str, authorization_servers, scopes=SCOPES) -> dict:
     """The protected resource metadata document (RFC 9728) a store serves."""
     return {
         "resource": resource,
@@ -920,7 +1039,9 @@ def resource_metadata(resource, authorization_servers, scopes=SCOPES):
     }
 
 
-def challenge(resource_metadata_url=None, *, error=None, scope=None):
+def challenge(
+    resource_metadata_url: str | None = None, *, error: str | None = None, scope=None
+) -> str:
     """The `WWW-Authenticate` value for a 401 or 403, e.g. `Bearer resource_metadata="..."`."""
     params = []
     if resource_metadata_url:

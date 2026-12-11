@@ -557,3 +557,297 @@ def test_refusals_before_any_request(monkeypatch):
     omp.connect("https://memory.example.com", token="x")  # fine, and still no request
     omp.connect("http://localhost:8800", token="x")
     assert calls == []
+
+
+# --- mistakes a new user makes: clear errors, never a raw traceback ------------------------
+
+
+def answering(body, status=200, headers=None):
+    """A localhost HTTP server that gives every request the same answer."""
+    import http.server
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+@pytest.fixture
+def fake():
+    """`fake(body, status=200, headers=None)` -> the URL of a server that always says that."""
+    started = []
+
+    def start(body, status=200, headers=None):
+        started.append(answering(body, status, headers))
+        return f"http://127.0.0.1:{started[-1].server_address[1]}"
+
+    yield start
+    for httpd in started:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def read_all(sock):
+    """Everything a server sends before it closes the connection."""
+    sock.settimeout(10)
+    out = b""
+    while chunk := sock.recv(4096):
+        out += chunk
+    return out
+
+
+def free_port():
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_connect_refuses_bad_arguments_at_once(hub):
+    with pytest.raises(TypeError, match="url must be a string"):
+        omp.connect(None)
+    with pytest.raises(ValueError, match="did you mean 'http://127.0.0.1:8800'"):
+        omp.connect("127.0.0.1:8800")
+    with pytest.raises(ValueError, match="query or fragment"):
+        omp.connect(hub.url + "?x=1")
+    with pytest.raises(ValueError, match="not an http"):
+        omp.connect("http://127.0.0.1:port")
+    for timeout in (0, -1, None, "5", True):
+        with pytest.raises(ValueError, match="timeout must be a positive number"):
+            omp.connect(hub.url, timeout=timeout)
+    with pytest.raises(TypeError, match="token must be a string"):
+        omp.connect(hub.url, token=123)
+    with pytest.raises(ValueError, match="token is empty"):
+        omp.connect(hub.url, token="")
+    for token in ("two words", "line\nbreak", "tök"):
+        with pytest.raises(ValueError, match="whitespace or non-ASCII") as info:
+            omp.connect(hub.url, token=token)
+        assert token not in str(info.value)  # a token is never echoed
+    for auth in ("secret", {"secret": ["omp:read"]}):
+        with pytest.raises(TypeError, match="token=, not auth="):
+            omp.connect(hub.url, auth=auth)
+    # surrounding whitespace and a trailing slash are not part of the address
+    assert omp.connect(f"  {hub.url}/ \n").url == hub.url
+
+
+def test_unreachable_stores_say_what_to_check(hub):
+    port = free_port()
+    with pytest.raises(omp.RemoteError, match="nothing is listening at 127.0.0.1") as info:
+        omp.connect(f"http://127.0.0.1:{port}").recall("x")
+    assert (info.value.status, info.value.code) == (None, "unreachable")
+
+    with pytest.raises(omp.RemoteError, match="http:// instead of https://") as info:
+        omp.connect(hub.url.replace("http://", "https://"), timeout=5).info()
+    assert info.value.code == "unreachable"
+
+    import socket
+
+    with socket.socket() as silent:  # accepts connections and never answers
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(1)
+        url = f"http://127.0.0.1:{silent.getsockname()[1]}"
+        started = time.monotonic()
+        with pytest.raises(
+            omp.RemoteError, match=r"no answer within 0.3 seconds.*timeout="
+        ) as info:
+            omp.connect(url, timeout=0.3).info()
+        assert time.monotonic() - started < 5
+        assert (info.value.status, info.value.code) == (None, "unreachable")
+
+    with socket.socket() as rude:  # answers, but not with HTTP
+        rude.bind(("127.0.0.1", 0))
+        rude.listen(1)
+
+        def talk():
+            conn, _ = rude.accept()
+            conn.recv(1000)
+            conn.sendall(b"220 smtp ready\r\n")
+            conn.close()
+
+        thread = threading.Thread(target=talk, daemon=True)
+        thread.start()
+        with pytest.raises(omp.RemoteError, match="did not answer with valid HTTP") as info:
+            omp.connect(f"http://127.0.0.1:{rude.getsockname()[1]}", timeout=5).info()
+        assert (info.value.status, info.value.code) == (None, "invalid")
+        thread.join()
+
+
+def test_a_missing_token_says_how_to_pass_one(guarded):
+    with pytest.raises(omp.RemoteError, match=r"pass token= or auth= to omp.connect\(\)") as info:
+        omp.connect(guarded.url).recall("x")
+    assert (info.value.status, info.value.code) == (401, "unauthenticated")
+    with pytest.raises(omp.RemoteError) as info:
+        omp.connect(guarded.url, token="wrong").recall("x")
+    assert info.value.message == "the token is not valid"
+
+
+def test_an_auth_object_that_gives_no_token_is_a_remote_error(hub):
+    class Broken:
+        def token(self, resource):
+            return None
+
+    with pytest.raises(omp.RemoteError, match=r"Broken.token\(\) gave no token") as info:
+        omp.connect(hub.url, auth=Broken()).pull()
+    assert info.value.code == "unauthenticated"
+
+    class TokenOnly:  # no rejected(): a 401 is still the server's 401, not an AttributeError
+        def token(self, resource):
+            return "wrong"
+
+    with omp.serve(omp.MemoryStore(), auth={"right": ALL}) as server:
+        with pytest.raises(omp.RemoteError) as info:
+            omp.connect(server.url, auth=TokenOnly()).pull()
+        assert info.value.status == 401
+
+
+def test_the_wrong_address_is_named_as_such(hub, fake):
+    # the store's address with a path of the wire tacked on
+    with pytest.raises(omp.RemoteError, match="base address, without /omp/") as info:
+        omp.connect(hub.url + "/omp").recall("x")
+    assert info.value.status == 501
+
+    # some other web server
+    for body, status in ((b"<html>Not here</html>", 404), (b"", 500), (b"plain words", 502)):
+        with pytest.raises(omp.RemoteError, match="did not answer as an OMP store") as info:
+            omp.connect(fake(body, status)).recall("x")
+        assert (info.value.status, info.value.code) == (status, "http_error")
+        assert "<html>" not in info.value.message
+    assert "it said: plain words" in info.value.message
+
+    # an MCP endpoint: its JSON-RPC error is not mistaken for an OMP one
+    with omp.serve_mcp(omp.MemoryStore(), port=0) as mcp_server:
+        with pytest.raises(omp.RemoteError, match="the MCP endpoint is /mcp") as info:
+            omp.connect(mcp_server.url).recall("x")
+        assert (info.value.status, info.value.code) == (404, "http_error")
+
+    # a redirect is never followed, and says where it points
+    url = fake(b"", 302, {"Location": "https://elsewhere.example/store"})
+    with pytest.raises(omp.RemoteError, match="redirects to https://elsewhere.example/store"):
+        omp.connect(url).info()
+
+
+def test_answers_that_are_not_the_wire_are_remote_errors(fake):
+    pages = [
+        b"<html>hello</html>",
+        b"[]",
+        b"{}",
+        b'{"memories": 5, "cursor": "c"}',
+        b'{"memories": [], "tombstones": "no", "cursor": "c"}',
+        b'{"manifest": "text", "memories": [], "cursor": "c"}',
+    ]
+    for body in pages:
+        remote = omp.connect(fake(body))
+        for use in (lambda: remote.recall("x"), lambda: remote.remember("x"), remote.pull):
+            with pytest.raises(omp.RemoteError) as info:
+                use()
+            assert (info.value.status, info.value.code) == (200, "invalid"), body
+        with pytest.raises(omp.RemoteError):
+            omp.MemoryStore().sync(remote)
+
+    # a page that reads as an empty feed, but a push that is never acknowledged: the write
+    # must not pass for stored
+    for body in (b'{"memories": [], "cursor": "c"}', b'{"cursor": "c", "receipts": 5}'):
+        remote = omp.connect(fake(body))
+        with pytest.raises(omp.RemoteError, match="receipts") as info:
+            remote.remember("never stored")
+        assert info.value.code == "invalid"
+        assert remote.all() == []  # the replica was dropped with the failed write
+
+
+def test_sync_needs_a_remote_store(hub):
+    store = omp.MemoryStore()
+    with pytest.raises(TypeError, match=r"pass omp.connect\('http"):
+        store.sync(hub.url)
+    with pytest.raises(TypeError, match="needs a remote store, not MemoryStore"):
+        omp.sync(store, omp.MemoryStore())
+
+
+# --- the server: clear refusals, clean stops -----------------------------------------------
+
+
+def test_serve_refuses_bad_arguments(hub):
+    store = omp.MemoryStore()
+    with pytest.raises(TypeError, match="needs a store"):
+        omp.serve("./memory")
+    with pytest.raises(OSError, match=r"cannot serve on 127.0.0.1:\d+.*port=0") as info:
+        omp.serve(store, port=hub.port)
+    assert info.value.errno is not None
+    for port in ("8800", 70000, -1, True):
+        with pytest.raises(ValueError, match="port must be an integer"):
+            omp.serve(store, port=port)
+    with pytest.raises(TypeError, match="list of strings"):
+        omp.serve(store, auth={"secret": "omp:read"})  # would grant 'o', 'm', 'p', ...
+    with pytest.raises(TypeError, match="auth must be"):
+        omp.serve(store, auth="secret")
+
+
+def test_server_lifecycle_and_repr():
+    server = omp.Server(omp.MemoryStore())
+    assert repr(server) == f"Server('{server.url}', not started)"
+    assert server.start() is server.start()  # a second start is the same server, one thread
+    assert repr(server) == f"Server('{server.url}')"
+    assert omp.connect(server.url).info()["origin"] == server.store.origin
+    server.close()
+    server.close()
+    assert repr(server) == f"Server('{server.url}', closed)"
+    with pytest.raises(RuntimeError, match="is closed"):
+        server.start()
+    with pytest.raises(omp.RemoteError, match="nothing is listening"):
+        omp.connect(server.url).info()
+    # the port is free again
+    with omp.serve(omp.MemoryStore(), port=server.port) as again:
+        assert again.port == server.port
+
+
+def test_a_stalled_client_does_not_hold_a_thread_forever(hub):
+    import socket
+
+    hub.request_timeout = 0.3
+    before = threading.active_count()
+    with socket.create_connection(("127.0.0.1", hub.port)) as s:
+        s.sendall(b"POST /omp/changes HTTP/1.1\r\nContent-Length: 100\r\n\r\n{")
+        answer = read_all(s)
+    assert answer.startswith(b"HTTP/1.0 408") and b'"timeout"' in answer
+    with socket.create_connection(("127.0.0.1", hub.port)) as s:
+        s.sendall(b"GET /omp/info HTTP/1.1\r\n")  # headers that never end
+        assert read_all(s) == b""  # dropped, nothing to answer
+    deadline = time.monotonic() + 5
+    while threading.active_count() > before and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert threading.active_count() <= before
+    assert omp.connect(hub.url).info()["origin"] == hub.store.origin  # and still serving
+
+
+def test_a_body_shorter_than_its_content_length_is_400(hub):
+    import socket
+
+    with socket.create_connection(("127.0.0.1", hub.port)) as s:
+        s.sendall(b"POST /omp/changes HTTP/1.1\r\nContent-Length: 100\r\n\r\n{}")
+        s.shutdown(socket.SHUT_WR)
+        answer = read_all(s)
+    assert answer.startswith(b"HTTP/1.0 400") and b"shorter than its Content-Length" in answer
+
+
+def test_a_wrong_path_on_the_server_says_where_the_endpoints_are(hub):
+    request = urllib.request.Request(hub.url + "/mcp", data=b"{}", method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with pytest.raises(urllib.error.HTTPError) as raw:
+        opener.open(request, timeout=10)
+    assert raw.value.code == 404
+    assert "under /omp/" in json.loads(raw.value.read())["message"]

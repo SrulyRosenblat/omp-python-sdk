@@ -10,8 +10,13 @@ remote one: it pulls the remote's changes since the cursor the store keeps for
 that remote, then pushes the store's own changes since its last push.
 """
 
+from __future__ import annotations
+
 import base64
+import http.client
 import json
+import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -30,9 +35,13 @@ class RemoteError(Exception):
     `code` and `message` come from the server's `{"error", "message"}` body. When the
     server answered 200 but rejected the item a `RemoteStore` write sent, `status` is
     None and `code` is the receipt's reason (for example `forbidden` or `forgotten`).
+
+    Without an HTTP answer `code` is `unreachable` (nothing listening, a wrong host, a
+    timeout) or `invalid` (something answered, but not as an OMP store); `message` says
+    which and what to check.
     """
 
-    def __init__(self, status, code, message):
+    def __init__(self, status: int | None, code: str, message: str):
         prefix = f"HTTP {status} " if status else ""
         super().__init__(f"{prefix}{code}: {message}")
         self.status = status
@@ -58,21 +67,101 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # never carry a bearer token to wherever a redirect points
 
 
-def _error(status, raw):
+def _error(status, raw, method="", url="", headers=None):
+    """The RemoteError for an HTTP error answer: the server's own code and message when the
+    body is the sync binding's `{"error", "message"}`, else what was asked and what to check."""
     try:
         doc = json.loads(raw or b"{}")
     except ValueError:
         doc = None
-    if not isinstance(doc, dict):
-        text = (raw or b"").decode("utf-8", "replace").strip()[:200]
-        return RemoteError(status, "http_error", text or f"HTTP {status}")
-    return RemoteError(status, doc.get("error") or "http_error", doc.get("message") or "")
+    if isinstance(doc, dict) and isinstance(doc.get("error"), str) and doc["error"]:
+        message = doc.get("message")
+        return RemoteError(status, doc["error"], message if isinstance(message, str) else "")
+    asked = f"{method} {url}".strip() or "the request"
+    location = headers.get("Location") if headers is not None else None
+    if 300 <= status < 400 and location:
+        return RemoteError(
+            status,
+            "http_error",
+            f"{asked} redirects to {location}; redirects are never followed, "
+            "so connect to the address it points at",
+        )
+    nested = doc.get("error") if isinstance(doc, dict) else None
+    if isinstance(nested, dict) and isinstance(nested.get("message"), str):
+        text = nested["message"]  # a JSON-RPC error, e.g. from an MCP endpoint
+    else:
+        text = (raw or b"").decode("utf-8", "replace").strip()
+    text = " ".join(text.split())[:200]
+    said = f" (it said: {text})" if text and not text.startswith("<") else ""
+    return RemoteError(
+        status,
+        "http_error",
+        f"{asked} did not answer as an OMP store{said}; check the address given to omp.connect()",
+    )
+
+
+def _unreachable(method, url, error, timeout):
+    """The RemoteError for a request that got no HTTP answer."""
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    parts = urllib.parse.urlsplit(url)
+    if isinstance(reason, TimeoutError) or "timed out" in str(reason):
+        detail = (
+            f"no answer within {timeout:g} seconds; the store may be busy or the address "
+            "wrong (a longer limit is omp.connect(url, timeout=...))"
+        )
+    elif isinstance(reason, ConnectionRefusedError):
+        detail = (
+            f"nothing is listening at {parts.netloc} (connection refused); "
+            "check the host and port, and that the store is being served"
+        )
+    elif isinstance(reason, socket.gaierror):
+        detail = f"the host {parts.hostname!r} was not found; check the address"
+    elif isinstance(reason, ssl.SSLCertVerificationError):
+        detail = f"the TLS certificate of {parts.netloc} could not be verified: {reason}"
+    elif isinstance(reason, ssl.SSLError) and "WRONG_VERSION_NUMBER" in str(reason):
+        detail = (
+            f"{parts.netloc} does not speak TLS; if it is a plain-http store "
+            "(omp.serve() is), connect with http:// instead of https://"
+        )
+    elif isinstance(reason, http.client.HTTPException):
+        detail = (
+            f"{parts.netloc} did not answer with valid HTTP "
+            f"({type(reason).__name__}: {reason}); is it an OMP store?"
+        )
+        return RemoteError(None, "invalid", f"{method} {url} failed: {detail}")
+    else:
+        detail = str(reason) or type(reason).__name__
+    return RemoteError(None, "unreachable", f"{method} {url} failed: {detail}")
+
+
+def _check_token(token):
+    """Refuse a fixed token that could never be sent as a Bearer header (never echoed)."""
+    if not isinstance(token, str):
+        raise TypeError(f"token must be a string, not {type(token).__name__}")
+    if not token:
+        raise ValueError("token is empty; pass token=None to connect without one")
+    if not token.isascii() or any(c <= " " or c == "\x7f" for c in token):
+        raise ValueError(
+            "token has whitespace or non-ASCII characters; check for a stray newline or quote"
+        )
+
+
+def _check_lists(doc, status, what, names):
+    for name in names:
+        if doc.get(name) is not None and not isinstance(doc[name], list):
+            raise RemoteError(
+                status, "invalid", f"{what} answered with `{name}` that is not a list"
+            )
 
 
 class SyncResult:
-    """What one `sync()` did: `pulled` and `pushed` are Receipts."""
+    """What one `sync()` did: `pulled` and `pushed` are Receipts.
 
-    def __init__(self, pulled, pushed):
+    `pulled` has one line for each change the remote sent and what this store did with
+    it; `pushed` one for each change sent and what the remote did with it.
+    """
+
+    def __init__(self, pulled: Receipt, pushed: Receipt):
         self.pulled = pulled
         self.pushed = pushed
 
@@ -81,18 +170,47 @@ class SyncResult:
 
 
 class RemoteStore(MemoryStore):
-    """A store reached over HTTP, held as an in-memory replica. Use `omp.connect()`."""
+    """A store reached over HTTP, held as an in-memory replica. Use `omp.connect()`.
 
-    def __init__(self, url, token=None, auth=None, timeout=30):
+    `url` is the store's base address (no `/omp/...` path), `timeout` the seconds one
+    request may take. Nothing is sent until the first call. Every failure to talk to
+    the store is a `RemoteError`; a failure to get a token from an `omp.oauth` auth
+    object is an `omp.oauth.OAuthError`.
+    """
+
+    def __init__(
+        self, url: str, token: str | None = None, auth: object = None, timeout: float = 30
+    ):
         super().__init__()
         if token is not None and auth is not None:
             raise ValueError("pass token= or auth=, not both")
-        self.url = url.rstrip("/")
+        if not isinstance(url, str):
+            raise TypeError(
+                f"url must be a string such as 'http://127.0.0.1:8800', not {type(url).__name__}"
+            )
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
+            raise ValueError(f"timeout must be a positive number of seconds, not {timeout!r}")
+        if token is not None:
+            _check_token(token)
+        elif auth is not None and not callable(getattr(auth, "token", None)):
+            raise TypeError(
+                "auth must be an object with token(resource) and rejected(resource, "
+                "www_authenticate), such as omp.oauth.login(); a fixed bearer token goes "
+                f"in token=, not auth= (got {type(auth).__name__})"
+            )
+        self.url = url.strip().rstrip("/")
         self.auth = _Token(token) if token is not None else auth
         self.timeout = timeout
-        parts = urllib.parse.urlsplit(self.url)
+        try:
+            parts = urllib.parse.urlsplit(self.url)
+            parts.port  # a port that is not a number raises here, not at the first request
+        except ValueError as e:
+            raise ValueError(f"not an http(s) URL: {url!r} ({e})") from None
         if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise ValueError(f"not an http(s) URL: {url!r}")
+            hint = "" if "://" in url else f"; did you mean 'http://{url.strip()}'?"
+            raise ValueError(f"not an http(s) URL: {url!r}{hint}")
+        if parts.query or parts.fragment:
+            raise ValueError(f"{url!r} has a query or fragment; pass the store's base address only")
         if self.auth is not None and parts.scheme != "https" and not _is_loopback(parts.hostname):
             raise ValueError(
                 f"refusing to send a token to {url!r}: a store needs https "
@@ -108,20 +226,58 @@ class RemoteStore(MemoryStore):
 
     # the raw calls of the wire
 
-    def info(self):
-        """`GET /omp/info`: who the store is and what it supports."""
+    def info(self) -> dict:
+        """`GET /omp/info`: who the store is and what it supports. Needs no token, so it
+        is also the cheapest check that the address is right and the store is up."""
         return self._json("GET", "/omp/info", send_token=False)
 
-    def pull(self, since=None, limit=None, wait=None):
-        """`GET /omp/changes`: one page of the feed, as the server sent it."""
-        params = {"since": since, "limit": limit, "wait": wait}
-        return self._json("GET", "/omp/changes", params, extra_timeout=wait or 0)
+    def pull(
+        self, since: str | None = None, limit: int | None = None, wait: float | None = None
+    ) -> dict:
+        """`GET /omp/changes`: one page of the feed, as the server sent it.
 
-    def push(self, delta, dry_run=False, idempotency_key=None):
-        """`POST /omp/changes`: send a delta; returns `{receipts, cursor, dry_run}`."""
+        `since` is the cursor of an earlier page (None starts from the beginning), `limit`
+        the most items wanted, `wait` the seconds the server may hold the request open
+        until there is something new. Raises `RemoteError` (status 410 for a cursor the
+        server no longer knows).
+        """
+        params = {"since": since, "limit": limit, "wait": wait}
+        extra = wait if isinstance(wait, (int, float)) and wait > 0 else 0
+        page = self._json("GET", "/omp/changes", params, extra_timeout=extra)
+        what = f"GET {self.url}/omp/changes"
+        if "cursor" not in page and "memories" not in page:
+            raise RemoteError(
+                200,
+                "invalid",
+                f"{what} answered with JSON that is not a page of an OMP feed (no `cursor`, "
+                "no `memories`); check the address given to omp.connect()",
+            )
+        if page.get("manifest") is not None and not isinstance(page["manifest"], dict):
+            raise RemoteError(
+                200, "invalid", f"{what} answered with a `manifest` that is not an object"
+            )
+        _check_lists(page, 200, what, ("memories", "tombstones", "withdrawn"))
+        return page
+
+    def push(self, delta: dict, dry_run: bool = False, idempotency_key: str | None = None) -> dict:
+        """`POST /omp/changes`: send a delta; returns `{receipts, cursor, dry_run}`.
+
+        `delta` has the shape of `store.changes()`. With `dry_run=True` the server says
+        what it would do and stores nothing. A repeat with the same `idempotency_key`
+        gets the first answer again. Raises `RemoteError` when the server refuses the
+        whole push; a refusal of one item is a `rejected` receipt instead.
+        """
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
         params = {"dry_run": "true" if dry_run else None}
-        return self._json("POST", "/omp/changes", params, body=delta, headers=headers)
+        answer = self._json("POST", "/omp/changes", params, body=delta, headers=headers)
+        if not isinstance(answer.get("receipts"), list):
+            raise RemoteError(
+                200,
+                "invalid",
+                f"POST {self.url}/omp/changes answered without a list of `receipts`, so "
+                "nothing says the push was applied; check the address given to omp.connect()",
+            )
+        return answer
 
     def _fetch_body(self, origin, identifier, version):
         """`GET /omp/body`: candidate `{body, body_encoding}` readings of a left-out body.
@@ -142,24 +298,53 @@ class RemoteStore(MemoryStore):
         url = self.url + path + ("?" + urllib.parse.urlencode(query) if query else "")
         data = json.dumps(body).encode("utf-8") if body is not None else None
         use_auth = send_token and self.auth is not None
+        timeout = self.timeout + extra_timeout
         for attempt in (1, 2):
             sent = {"Accept": "application/json", **(headers or {})}
             if data is not None:
                 sent["Content-Type"] = "application/json"
             if use_auth:
-                sent["Authorization"] = "Bearer " + self.auth.token(self.url)
-            request = urllib.request.Request(url, data=data, headers=sent, method=method)
+                token = self.auth.token(self.url)
+                if not isinstance(token, str) or not token:
+                    raise RemoteError(
+                        None,
+                        "unauthenticated",
+                        f"{type(self.auth).__name__}.token() gave no token for {self.url} "
+                        f"(it returned {type(token).__name__})",
+                    )
+                sent["Authorization"] = "Bearer " + token
             try:
-                with self._opener.open(request, timeout=self.timeout + extra_timeout) as resp:
-                    return resp.status, resp.headers, resp.read()
-            except urllib.error.HTTPError as e:
-                status, answer, raw = e.code, e.headers, e.read()
-            except (urllib.error.URLError, OSError) as e:
-                raise RemoteError(None, "unreachable", f"{method} {url} failed: {e}") from e
+                request = urllib.request.Request(url, data=data, headers=sent, method=method)
+                try:
+                    with self._opener.open(request, timeout=timeout) as resp:
+                        return resp.status, resp.headers, resp.read()
+                except urllib.error.HTTPError as e:
+                    status, answer, raw = e.code, e.headers, e.read()
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                raise _unreachable(method, url, e, timeout) from e
+            except ValueError as e:  # a URL or header value http.client will not send
+                raise RemoteError(None, "invalid", f"{method} {url} could not be sent: {e}") from e
             if status == 401 and use_auth and attempt == 1:
-                self.auth.rejected(self.url, answer.get("WWW-Authenticate"))
+                rejected = getattr(self.auth, "rejected", None)
+                if callable(rejected):
+                    rejected(self.url, answer.get("WWW-Authenticate"))
                 continue
-            raise _error(status, raw)
+            error = _error(status, raw, method, url, answer)
+            if status in (404, 501) and "/omp" in urllib.parse.urlsplit(self.url).path:
+                error = RemoteError(
+                    status,
+                    error.code,
+                    f"{error.message} (omp.connect() takes the store's base address, "
+                    f"without /omp/...; got {self.url})",
+                )
+            if status == 401 and self.auth is None:
+                error = RemoteError(
+                    status,
+                    error.code,
+                    f"{error.message} (this store needs a token: "
+                    "pass token= or auth= to omp.connect())",
+                )
+            raise error
 
     def _json(self, method, path, params=None, **kwargs):
         status, _, raw = self._request(method, path, params, **kwargs)
@@ -168,7 +353,12 @@ class RemoteStore(MemoryStore):
         except ValueError:
             doc = None
         if not isinstance(doc, dict):
-            raise RemoteError(status, "invalid", f"{method} {path} did not return a JSON object")
+            raise RemoteError(
+                status,
+                "invalid",
+                f"{method} {self.url}{path} did not return a JSON object; "
+                "check that the address given to omp.connect() is an OMP store",
+            )
         return doc
 
     # a store: pull before a read, push after a write
@@ -251,12 +441,19 @@ class RemoteStore(MemoryStore):
         self.__dict__["_state"] = None
 
 
-def connect(url, token=None, auth=None, timeout=30):
+def connect(
+    url: str, token: str | None = None, auth: object = None, timeout: float = 30
+) -> RemoteStore:
     """A store at `url` that speaks the sync binding, used like a local store.
 
-    `token` is a bearer token; `auth` is an object with `token(resource)` and
-    `rejected(resource, www_authenticate)`, such as `omp.oauth.login()`. A token is
-    never sent over plain http except to a loopback host.
+    `url` is the store's base address, e.g. `http://127.0.0.1:8800`. `token` is a bearer
+    token; `auth` is an object with `token(resource)` and `rejected(resource,
+    www_authenticate)`, such as `omp.oauth.login()`. A token is never sent over plain
+    http except to a loopback host. `timeout` is the seconds one request may take.
+
+    Nothing is sent here: a bad argument raises ValueError or TypeError at once, and a
+    store that cannot be reached raises `RemoteError` at the first call (`info()` is a
+    cheap one to check with).
     """
     return RemoteStore(url, token=token, auth=auth, timeout=timeout)
 
@@ -264,13 +461,24 @@ def connect(url, token=None, auth=None, timeout=30):
 # sync
 
 
-def sync(store, remote, dry_run=False, wait=None):
+def sync(store, remote, dry_run: bool = False, wait: float | None = None) -> SyncResult:
     """Pull `remote`'s changes into `store`, then push `store`'s own changes to `remote`.
 
-    Cursors are kept in `store.state["peers"][remote.url]`. With `dry_run=True` nothing
-    is stored on either side and no cursor moves. `wait` holds the first pull open for
-    up to that many seconds until the remote has something new.
+    `remote` is what `omp.connect(url)` returns. Cursors are kept in
+    `store.state["peers"][remote.url]`. With `dry_run=True` nothing is stored on either
+    side and no cursor moves. `wait` holds the first pull open for up to that many
+    seconds until the remote has something new. Returns a `SyncResult`; raises
+    `RemoteError` when the remote cannot be reached or refuses.
     """
+    if not all(hasattr(remote, name) for name in ("url", "pull", "push")):
+        if isinstance(remote, str):
+            got = f"the string {remote!r}; pass omp.connect({remote!r})"
+        else:
+            got = f"{type(remote).__name__}; pass what omp.connect(url) returns"
+        raise TypeError(
+            f"sync() needs a remote store, not {got} "
+            "(to copy between two local stores use other.import_from(store))"
+        )
     # Take what to send before pulling: a pulled revision that branches with a local
     # one marks the memory as coming from the remote, which would hide the local one.
     pages, cursor = _outgoing(store, remote)
