@@ -77,6 +77,97 @@ omp list ./memory
 omp export ./memory backup.omp.json
 ```
 
+## Quick tour
+
+```python
+import omp
+
+# one memory
+m = omp.Memory("Status updates are due Fridays from Sep 15.",
+               title="Status updates move to Friday", tags=["preference"])
+m.to_dict()        # interchange form: every field
+m.to_runtime()     # runtime form: what an agent sees
+m.to_markdown()    # runtime form as front matter + body (spec Appendix A)
+m = omp.load("memory.json")       # also reads .md with front matter, a sidecar, or neither
+m = omp.loads(text)               # JSON or front-matter markdown, sniffed
+omp.check(m)                      # [] or a list of problem strings
+
+# a store
+store = omp.open("./memory")      # a folder of markdown; a bare folder works
+m = store.remember("User prefers concise answers.", tags=["preference"], by="user:jordan")
+store.recall("concise")           # list[Memory], current reads only
+store.get(m.identifier)
+store.revise(m.identifier, "User prefers short answers.", by="agent:notes")
+store.delete(m.identifier, by="user:jordan")
+store.forget(m.identifier, reason="user_request", by="user:jordan")   # leaves a tombstone
+
+# exchange
+store.export_to("backup.omp.json")
+receipt = other.import_from("backup.omp.json")     # also accepts another Store
+for line in receipt:
+    print(line.identifier, line.outcome, line.reason)
+
+# an agent
+tools = store.tools()                     # remember / recall, MCP shape (inputSchema)
+tools = store.tools(format="openai")      # {"type": "function", "function": {...}}
+tools = store.tools(format="anthropic")   # {"name", "description", "input_schema"}
+result = store.call("recall", {"query": "status updates"})
+```
+
+## Connect to an existing memory store
+
+### A store served over HTTP
+
+`omp.connect()` gives you a served store that you use like a local one, and `sync()` keeps a
+local folder in step with it.
+
+```python
+import omp
+from omp import oauth
+
+# serve a store
+server = omp.serve(store, port=8800, auth={"secret-token": ["omp:read", "omp:write"]})
+server.url, server.port            # server.close(), or use it as a context manager
+
+# use a served store like a local one
+remote = omp.connect("http://127.0.0.1:8800", token="secret-token")
+m = remote.remember("Status updates are due Fridays.")
+remote.recall("status")
+
+# keep a local store in step with it
+store = omp.open("./memory")
+result = store.sync(remote)        # pull, then push; also omp.sync(store, remote)
+result.pulled, result.pushed       # Receipts
+store.sync(remote, dry_run=True)   # the receipts both ways, nothing stored, no cursor moved
+```
+
+`auth` also takes the OAuth helpers in `omp.oauth` (`client_credentials`, `login`,
+`introspection`, `jwt`). `omp.RemoteError` says what went wrong when a store is unreachable or
+refuses a request. Details: [Remote stores and sync](docs/remote-and-sync.md).
+
+### Your own memory system
+
+Wrap the storage you already have by subclassing `omp.Store`:
+
+```python
+import omp
+
+class MyStore(omp.Store):
+    def save(self, memory): ...    # store the current revision under memory.key
+    def load(self, key): ...       # -> Memory or None
+    def remove(self, key): ...
+    def all(self): ...             # -> iterable of Memory
+    def search(self, query, limit): ...   # optional; the default scans all()
+```
+
+`omp.MemoryStore()` keeps everything in memory. A subclass that implements only `save`, `load`,
+`remove` and `all` gets everything else: versions and lineage, branches, deletes, forgets and
+tombstones, export and import, the change feed and the agent tools. Its store state (origin,
+change log, tombstones, branches) is kept in memory unless it also overrides `load_state()` and
+`save_state(state=None)`.
+
+Details: [Stores](docs/stores.md#write-your-own-store).
+
 ## Examples
 
 The scripts in [`examples/`](examples) each run on their own, work in a temporary folder and
