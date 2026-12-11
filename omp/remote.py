@@ -118,7 +118,11 @@ def _unreachable(method, url, error, timeout):
         detail = f"the host {parts.hostname!r} was not found; check the address"
     elif isinstance(reason, ssl.SSLCertVerificationError):
         detail = f"the TLS certificate of {parts.netloc} could not be verified: {reason}"
-    elif isinstance(reason, ssl.SSLError) and "WRONG_VERSION_NUMBER" in str(reason):
+    elif isinstance(reason, ssl.SSLError) and any(
+        marker in str(reason).upper()
+        # OpenSSL words "the other end is not speaking TLS" differently by version
+        for marker in ("WRONG_VERSION_NUMBER", "RECORD LAYER FAILURE", "RECORD_LAYER_FAILURE")
+    ):
         detail = (
             f"{parts.netloc} does not speak TLS; if it is a plain-http store "
             "(omp.serve() is), connect with http:// instead of https://"

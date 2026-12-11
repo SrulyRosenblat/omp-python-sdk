@@ -119,7 +119,7 @@ project's `.claude/skills/`, to make it available. See
 ## Development
 
 ```bash
-pip install -e '.[dev]'     # pytest and ruff
+pip install -e '.[dev,jwt]' # pytest, ruff and cryptography
 pytest
 ruff check
 ```
@@ -135,7 +135,8 @@ Some tests are skipped unless something extra is present:
   `OMP_SYNC_STORE_FILES` to the path of its `sync-store-files` folder.
 - Three tests in `tests/test_mcp.py` check the MCP server against the official client and need
   the `mcp` package.
-- One test in `tests/test_auth_e2e.py` needs `cryptography`.
+- The JWT tests in `tests/test_oauth.py` and one in `tests/test_auth_e2e.py` need `cryptography`,
+  which the `jwt` extra installs.
 
 ## License
 
